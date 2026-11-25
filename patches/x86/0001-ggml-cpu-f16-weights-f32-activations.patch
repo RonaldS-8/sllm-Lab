@@ -1,0 +1,171 @@
+Subject: ggml-cpu: tinyBLAS kernel for F16 weights x F32 activations on AVX2
+
+Each job converts 16 rows of F16 weights to FP32 once, into a thread-local buffer, and reuses them for 36 columns of F32 activations with 4x3 FMA blocks. Taken before the generic F16 x F32 tinyBLAS path on AVX2+FMA builds; GGML_F16A_OFF=1 falls back to it.
+
+Base: llama.cpp de306972853640223d20ce57a3d9e44f6719d3db. Apply with: git apply <this file>
+---
+diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+index 36b80051b..926ae4cd8 100644
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -55,7 +55,9 @@
+ #include "simd-mappings.h"
+ 
+ #include <array>
++#include <cstdlib>
+ #include <type_traits>
++#include <vector>
+ 
+ #ifdef _MSC_VER
+ #define NOINLINE __declspec(noinline)
+@@ -1889,6 +1891,134 @@ class tinyBLAS_Q0_ARM {
+ };
+ #endif // __ARM_FEATURE_DOTPROD
+ 
++#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__) && !defined(__AVX512F__)
++// F16 weights (A) x F32 activations (B) on AVX2.
++// The F16 x F16 path converts both operands from F16 in every step of its inner loop (vcvtph2ps competes
++// with the FMAs for the same ports) and first rounds the activations to F16. Here a block of MB rows of A
++// is converted to F32 once into a per-thread buffer and reused for a chunk of NC columns of B, so the
++// inner loop is loads and FMAs only.
++class tinyBLAS_F16A {
++  public:
++    tinyBLAS_F16A(const ggml_compute_params * params, int64_t k,
++                  const ggml_fp16_t * A, int64_t lda,
++                  const float * B, int64_t ldb,
++                  float * C, int64_t ldc)
++        : params(params), A(A), B(B), C(C), k(k), lda(lda), ldb(ldb), ldc(ldc) {
++    }
++
++    bool matmul(int64_t m, int64_t n) {
++        if (m % MB != 0 || n < NC) {
++            return false;
++        }
++        const int64_t ytiles = m / MB;
++        const int64_t xtiles = (n + NC - 1) / NC;
++        const int64_t nb_job = ytiles * xtiles;
++
++        if (params->ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, params->nth);
++        }
++        ggml_barrier(params->threadpool);
++
++        static thread_local std::vector<float> abuf;
++        if ((int64_t) abuf.size() < MB * k) {
++            abuf.resize(MB * k);
++        }
++        float * Af = abuf.data();
++        int64_t converted = -1;
++
++        int64_t job = params->ith;
++        while (job < nb_job) {
++            // consecutive jobs share a row block, so a thread often reuses its converted rows
++            const int64_t ii = (job / xtiles) * MB;
++            const int64_t j0 = (job % xtiles) * NC;
++            const int64_t j1 = MIN(j0 + NC, n);
++            if (ii != converted) {
++                convert(ii, Af);
++                converted = ii;
++            }
++            // (Slicing k so that A, B and partial sums stay in L1 was tried and was slower here.)
++            for (int64_t bi = 0; bi < MB; bi += 4) {
++                int64_t jj = j0;
++                for (; jj + 3 <= j1; jj += 3) {
++                    bloc<3>(Af + bi * k, ii + bi, jj);
++                }
++                for (; jj < j1; ++jj) {
++                    bloc<1>(Af + bi * k, ii + bi, jj);
++                }
++            }
++            job = ggml_threadpool_chunk_add(params->threadpool, 1);
++        }
++
++        ggml_barrier(params->threadpool);
++        return true;
++    }
++
++  private:
++    static constexpr int64_t MB = 16;  // rows of A per job (converted once)
++    static constexpr int64_t NC = 36;  // columns of B per job
++
++    void convert(int64_t ii, float * Af) const {
++        for (int64_t r = 0; r < MB; ++r) {
++            const ggml_fp16_t * src = A + lda * (ii + r);
++            float * dst = Af + k * r;
++            int64_t l = 0;
++            for (; l + 8 <= k; l += 8) {
++                _mm256_storeu_ps(dst + l, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (src + l))));
++            }
++            for (; l < k; ++l) {
++                dst[l] = unhalf(src[l]);
++            }
++        }
++    }
++
++    // 4 rows of the converted A block (row stride k) x RN columns of B, dot products over k.
++    template <int RN>
++    inline void bloc(const float * Ab, int64_t ii, int64_t jj) const {
++        __m256 Cv[RN][4] = {};
++        int64_t l = 0;
++        for (; l + 8 <= k; l += 8) {
++            __m256 Bv[RN];
++            for (int j = 0; j < RN; ++j) {
++                Bv[j] = _mm256_loadu_ps(B + ldb * (jj + j) + l);
++            }
++            for (int i = 0; i < 4; ++i) {
++                const __m256 Av = _mm256_loadu_ps(Ab + k * i + l);
++                for (int j = 0; j < RN; ++j) {
++                    Cv[j][i] = _mm256_fmadd_ps(Av, Bv[j], Cv[j][i]);
++                }
++            }
++        }
++        if (l < k) {
++            const int rem = (int) (k - l);
++            __m256 Bv[RN];
++            for (int j = 0; j < RN; ++j) {
++                Bv[j] = load_partial<__m256>(B + ldb * (jj + j) + l, rem);
++            }
++            for (int i = 0; i < 4; ++i) {
++                const __m256 Av = load_partial<__m256>(Ab + k * i + l, rem);
++                for (int j = 0; j < RN; ++j) {
++                    Cv[j][i] = _mm256_fmadd_ps(Av, Bv[j], Cv[j][i]);
++                }
++            }
++        }
++        for (int j = 0; j < RN; ++j) {
++            for (int i = 0; i < 4; ++i) {
++                C[ldc * (jj + j) + (ii + i)] = hsum(Cv[j][i]);
++            }
++        }
++    }
++
++    const ggml_compute_params * params;
++    const ggml_fp16_t * const A;
++    const float * const B;
++    float * const C;
++    const int64_t k;
++    const int64_t lda;
++    const int64_t ldb;
++    const int64_t ldc;
++};
++#endif
++
+ #if defined(__AVX2__) || defined(__AVX512F__) || defined(__AVX__)
+ template <typename TA, typename TB, typename TC>
+ class tinyBLAS_Q0_AVX {
+@@ -4518,6 +4648,15 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+             return tb.matmul(m, n);
+         }
+ #elif (defined(__AVX__) || defined(__AVX2__)) && defined(__F16C__)
++#if defined(__AVX2__) && defined(__FMA__)
++        if (Btype == GGML_TYPE_F32 && getenv("GGML_F16A_OFF") == nullptr) {
++            tinyBLAS_F16A tb{ params, k,
++                (const ggml_fp16_t *)A, lda,
++                (const float *)B, ldb,
++                (float *)C, ldc};
++            return tb.matmul(m, n);
++        }
++#endif
+         if (Btype == GGML_TYPE_F16) {
+             tinyBLAS<8, __m256, __m256, ggml_fp16_t, ggml_fp16_t, float> tb{ params, k,
+                 (const ggml_fp16_t *)A, lda,

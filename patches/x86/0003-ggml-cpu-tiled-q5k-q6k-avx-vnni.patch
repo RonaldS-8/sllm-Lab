@@ -1,0 +1,186 @@
+Subject: ggml-cpu: AVX-VNNI microkernel for the tiled Q5_K/Q6_K path
+
+Ports the AVX-512 VNNI tiled microkernel to 256-bit AVX-VNNI: 8 weight rows x 8 columns per pass with vpdpbusd, the Q6_K offset taken off with bsums, the float epilogue in the AVX2 kernel order. Results are bit-identical. GGML_TILED_VNNI_OFF=1 falls back to the AVX2 kernel.
+
+Base: llama.cpp de306972853640223d20ce57a3d9e44f6719d3db. Apply with: git apply <this file>
+---
+diff --git a/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp b/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
+index 5819ac07c..a5724aec1 100644
+--- a/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
++++ b/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "ggml.h"
+ 
++#include <cstdlib>
+ #include <cstring>
+ 
+ #if defined(__AVX512VNNI__) || defined(__AVX2__) || defined(__AVX__)
+@@ -206,6 +207,117 @@ static void tiled_run_microtile_vnni(const tiled_tile_src0 & src0, const tiled_t
+ 
+ #endif // __AVX512VNNI__ && __AVX512VL__
+ 
++#if defined(__AVX2__) && defined(__AVXVNNI__) && !(defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512DQ__))
++// AVX-VNNI (VEX, 256-bit) port of the VNNI microkernel above, for CPUs with AVX-VNNI but no AVX-512
++// (Alder Lake and later client cores). Same src1 layout (tiled_repack_src1 transposes it into
++// [kg%16][kg/16][col][4]), same integer math: per subblock raw = dpbusd(weights, codes), less
++// BIAS*bsums, times the subblock scale; mins via bsums. The integers equal the AVX2 kernel's, and
++// the float epilogue is the AVX2 kernel's (mul by d0, fnmadd dmin*s2, fmadd by d1 into buf), so
++// the results are bit-identical to it. GGML_TILED_VNNI_OFF=1 selects the AVX2 kernel at run time.
++#define TILED_VNNI256 1
++static bool tiled_vnni256_enabled() {
++    static const bool on = getenv("GGML_TILED_VNNI_OFF") == nullptr;
++    return on;
++}
++
++// 8 src0 rows (i0, i0+8) x 8 src1 cols (j0+jh, j0+jh+8), jh = 0 or 8
++template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
++static void tiled_run_micro_vnni256_8x8(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
++                                        int i0, int j0, int jh, int num_k, int slab, float * buf, int buf_stride) {
++    constexpr int NB = TILED_TILE_K / SUBBLK;
++    constexpr int NS = SUBBLK / 16;
++    constexpr int NG = SUBBLK / 4;
++    constexpr int NUM_ROWS = 8;
++
++    const int nkr  = (NK > 0) ? NK : num_k;
++    const int seff = (NK > 0) ? 0 : slab;
++    const int qk_stride = nkr * TILED_TILE_K;
++    const int qk_off = seff * TILED_TILE_K;
++    const int nb_stride = NB * nkr;
++    const int nb_off = seff * NB;
++    const int bs_stride = (nkr == 1) ? TILED_TILE_ROWS : TILED_MICRO;
++    const int bs_off = seff * TILED_MICRO;
++    const int jc = j0 + jh;
++
++    const int8_t * cbase = &src1.q[(j0 / TILED_MICRO) * (TILED_MICRO * qk_stride) + qk_off + jh * 4];
++    const int32_t * bsums = src1.bsums;
++
++    __m256i s1_acc[NUM_ROWS];
++    for (int t = 0; t < NUM_ROWS; t++) { s1_acc[t] = _mm256_setzero_si256(); }
++
++    for (int s = 0; s < NB; s++) {
++        __m256i bias32 = _mm256_setzero_si256();
++        if constexpr (BIAS != 0) {
++            __m256i bsums32 = _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS) * bs_stride + jc]);
++            for (int u = 1; u < NS; u++) {
++                bsums32 = _mm256_add_epi32(bsums32, _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS + u) * bs_stride + jc]));
++            }
++            bias32 = _mm256_mullo_epi32(bsums32, _mm256_set1_epi32(BIAS));
++        }
++
++        __m256i acc[NUM_ROWS];
++        for (int t = 0; t < NUM_ROWS; t++) { acc[t] = _mm256_setzero_si256(); }
++#ifdef __GNUC__
++        #pragma GCC unroll 8
++#endif
++        for (int g = 0; g < NG; g++) {
++            const int kg = s * NG + g;
++            const __m256i codes = _mm256_loadu_si256((const __m256i *) (cbase + (kg % TILED_MICRO) * qk_stride + (kg / TILED_MICRO) * (TILED_MICRO * 4)));
++            for (int t = 0; t < NUM_ROWS; t++) {
++                int32_t u4;
++                memcpy(&u4, &src0.q[(i0 + t) * qk_stride + qk_off + kg * 4], 4);
++                acc[t] = _mm256_dpbusd_avx_epi32(acc[t], _mm256_set1_epi32(u4), codes);
++            }
++        }
++        for (int t = 0; t < NUM_ROWS; t++) {
++            __m256i rawi = acc[t];
++            if constexpr (BIAS != 0) {
++                rawi = _mm256_sub_epi32(rawi, bias32);
++            }
++            s1_acc[t] = _mm256_add_epi32(s1_acc[t],
++                _mm256_mullo_epi32(rawi, _mm256_set1_epi32(src0.scales[(i0 + t) * nb_stride + nb_off + s])));
++        }
++    }
++
++    __m256i s2_acc[NUM_ROWS];
++    if constexpr (HAS_MIN) {
++        for (int t = 0; t < NUM_ROWS; t++) { s2_acc[t] = _mm256_setzero_si256(); }
++        for (int s = 0; s < NB; s++) {
++            __m256i bsums32 = _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS) * bs_stride + jc]);
++            for (int u = 1; u < NS; u++) {
++                bsums32 = _mm256_add_epi32(bsums32, _mm256_loadu_si256((const __m256i *) &bsums[(bs_off + s * NS + u) * bs_stride + jc]));
++            }
++            for (int t = 0; t < NUM_ROWS; t++) {
++                s2_acc[t] = _mm256_add_epi32(s2_acc[t],
++                    _mm256_mullo_epi32(bsums32, _mm256_set1_epi32(src0.mins[(i0 + t) * nb_stride + nb_off + s])));
++            }
++        }
++    }
++
++    // epilogue, as the AVX2 kernel's
++    const __m256 src1_d_vec = _mm256_loadu_ps(&src1.d[seff * TILED_MICRO + jc]);
++    for (int t = 0; t < NUM_ROWS; t++) {
++        const int ar = i0 + t;
++        const int d_off = seff * TILED_MICRO + ar;
++        __m256 res_vec = _mm256_mul_ps(_mm256_set1_ps(src0.d[d_off]), _mm256_cvtepi32_ps(s1_acc[t]));
++        if constexpr (HAS_MIN) {
++            res_vec = _mm256_fnmadd_ps(_mm256_set1_ps(src0.dmin[d_off]), _mm256_cvtepi32_ps(s2_acc[t]), res_vec);
++        }
++        float * p = &buf[ar * buf_stride + jc];
++        _mm256_storeu_ps(p, _mm256_fmadd_ps(res_vec, src1_d_vec, _mm256_loadu_ps(p)));
++    }
++}
++
++template <int SUBBLK, bool HAS_MIN, int BIAS, int NK>
++static void tiled_run_microtile_vnni256(const tiled_tile_src0 & src0, const tiled_tile_src1 & src1,
++                                        int i0, int j0, int num_k, int slab, float * buf, int buf_stride) {
++    tiled_run_micro_vnni256_8x8<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0,     j0, 0, num_k, slab, buf, buf_stride);
++    tiled_run_micro_vnni256_8x8<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0,     j0, 8, num_k, slab, buf, buf_stride);
++    tiled_run_micro_vnni256_8x8<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + 8, j0, 0, num_k, slab, buf, buf_stride);
++    tiled_run_micro_vnni256_8x8<SUBBLK, HAS_MIN, BIAS, NK>(src0, src1, i0 + 8, j0, 8, num_k, slab, buf, buf_stride);
++}
++#endif // AVX-VNNI without AVX-512
++
+ #if defined(__AVX2__)
+ 
+ // AVX2 kernel.
+@@ -513,6 +625,16 @@ void tiled_run_microtile(const tiled_tile_src0 & src0, const tiled_tile_src1 & s
+         tiled_run_microtile_vnni<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+     }
+ #elif defined(__AVX2__)
++#if defined(TILED_VNNI256)
++    if (tiled_vnni256_enabled()) {
++        if (standard) {
++            tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 1>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
++        } else {
++            tiled_run_microtile_vnni256<SUBBLK, HAS_MIN, BIAS, 0>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
++        }
++        return;
++    }
++#endif
+     if (standard) {
+         tiled_run_microtile_avx2<SUBBLK, HAS_MIN, BIAS, 1, ACTBIAS>(src0, src1, i0, j0, num_k, slab, buf, buf_stride);
+     } else {
+@@ -639,6 +761,32 @@ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
+ // act-bias: pre-bias the activation in place (+128) so the MAC's maddubs(q1b, w) sees unsigned bytes;
+ // no transpose on AVX2 (natural layout). 16 rows x n_tiles*64 bytes, row r at base + r*row_stride
+ void tiled_repack_src1(tiled_tile_src1 * src1, int row0, int num_k, bool bias) {
++#if defined(TILED_VNNI256)
++    if (tiled_vnni256_enabled()) {
++        // the VNNI layout of the AVX-512 repack above: per 64-byte tile (16 k-groups of 4 bytes)
++        // of these 16 rows, a 16x16 int32 transpose, so that row (kg%16) of the band holds
++        // 4 bytes of each of the 16 columns. The VNNI kernel corrects BIAS with bsums, no act-bias.
++        GGML_UNUSED(bias);
++        const int n_tiles = num_k * (TILED_TILE_K / (TILED_MICRO * 4));
++        const int row_stride = num_k * TILED_TILE_K;
++        uint8_t * base = (uint8_t *) src1->q + row0 * row_stride;
++        for (int t = 0; t < n_tiles; t++) {
++            uint8_t * cbase = base + t * (TILED_MICRO * 4);
++            int32_t tmp[TILED_MICRO][TILED_MICRO];
++            for (int r = 0; r < TILED_MICRO; r++) {
++                memcpy(tmp[r], cbase + r * row_stride, TILED_MICRO * 4);
++            }
++            for (int c = 0; c < TILED_MICRO; c++) {
++                int32_t col[TILED_MICRO];
++                for (int r = 0; r < TILED_MICRO; r++) {
++                    col[r] = tmp[r][c];
++                }
++                memcpy(cbase + c * row_stride, col, TILED_MICRO * 4);
++            }
++        }
++        return;
++    }
++#endif
+     if (!bias) {
+         return;
+     }
