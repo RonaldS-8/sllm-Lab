@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Mon, 30 Nov 2026 16:41:09 +0800
+Subject: [PATCH] ggml-backend: let backends ask for weightless ops via
+ offload_op
+
+The scheduler consults offload_op only for ops with a weight in a host
+buffer. An op without weights is placed by expanding its neighbours'
+backends, so it stays on the CPU when they are CPU ops. Ask the
+higher-priority backends' offload_op for such ops too, so an accelerator
+backend can take weightless ops such as large-batch GATED_DELTA_NET.
+---
+ ggml/src/ggml-backend.cpp | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ffbcba3..80b164b 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1129,6 +1129,20 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
+         }
+     }
+ 
++    // An op without weights (none of its sources is a weight, or the loop above
++    // was skipped) can still be asked for by a higher-priority backend through
++    // offload_op, e.g. an accelerator backend running large-batch
++    // GATED_DELTA_NET. Without this the expansion passes leave such an
++    // op on the CPU whenever its neighbours are CPU ops.
++    if (sched->op_offload) {
++        for (int b = 0; b < sched->n_backends - 1; b++) {
++            if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
++                SET_CAUSE(tensor, "1.offn");
++                return b;
++            }
++        }
++    }
++
+     return -1;
+ }
+ 
