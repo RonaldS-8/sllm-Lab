@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Mon, 30 Nov 2026 16:21:44 +0800
+Subject: [PATCH] qwen35: fused DeltaNet conv without the concatenated input
+
+For one state slot (n_rs_seq == 0) the conv over [state ; qkv^T] is one
+CPU custom op that reads the cached state and qkv_mixed in place, instead
+of CONCAT (which transposes qkv) followed by SSM_CONV. The new state is
+taken from a concat of the state and the last three tokens only. Same
+result as before; per 512-token prefill CONCAT + SSM_CONV cost 0.66 s.
+---
+ src/models/delta-net-base.cpp | 90 +++++++++++++++++++++++++++++++++++
+ src/models/models.h           | 12 +++++
+ src/models/qwen35.cpp         | 13 +++--
+ 3 files changed, 111 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 2e15777..1c28f6e 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -521,6 +521,96 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
+     return conv_input;
+ }
+ 
++// dst (C, T, S) = causal depthwise conv of [state (K-1, C, S) ; qkv (C, T, S)]
++// with kernel (K, C), K = 4: dst[c, t] = sum_j w[c, j] * x(t + j - 3)[c], where
++// x(i < 0) comes from the state. Channels are split across threads; each
++// thread walks tokens in order and reads contiguous channel ranges, so
++// nothing is transposed.
++static void conv_fused_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(userdata);
++    const ggml_tensor * st = dst->src[0];
++    const ggml_tensor * x  = dst->src[1];
++    const ggml_tensor * w  = dst->src[2];
++    const int64_t C = x->ne[0], T = x->ne[1], S = x->ne[2];
++    const int64_t c0 = C * ith / nth, c1 = C * (ith + 1) / nth;
++    std::vector<float> wt(4 * (size_t) (c1 - c0));  // kernel taps, tap-major for this range
++    for (int64_t c = c0; c < c1; c++)
++        for (int j = 0; j < 4; j++)
++            wt[(size_t) j * (c1 - c0) + (c - c0)] = *(const float *) ((const char *) w->data + j * w->nb[0] + c * w->nb[1]);
++    const float * w0 = wt.data(), * w1 = w0 + (c1 - c0), * w2 = w1 + (c1 - c0), * w3 = w2 + (c1 - c0);
++    for (int64_t s = 0; s < S; s++) {
++        const char * xs = (const char *) x->data + s * x->nb[2];
++        const char * ss = (const char *) st->data + s * st->nb[2];
++        char * ds = (char *) dst->data + s * dst->nb[2];
++        // input row i of the concatenated sequence, element c
++        auto in = [&](int64_t i, int64_t c) -> float {
++            return i < 0 ? *(const float *) (ss + (i + 3) * st->nb[0] + c * st->nb[1])
++                         : *(const float *) (xs + i * x->nb[1] + c * x->nb[0]);
++        };
++        for (int64_t t = 0; t < T; t++) {
++            float * o = (float *) (ds + t * dst->nb[1]);
++            if (t >= 3) {
++                const float * a = (const float *) (xs + (t - 3) * x->nb[1]);
++                const float * b = (const float *) (xs + (t - 2) * x->nb[1]);
++                const float * c = (const float *) (xs + (t - 1) * x->nb[1]);
++                const float * d = (const float *) (xs + t * x->nb[1]);
++                for (int64_t k = c0; k < c1; k++) {
++                    const int64_t i = k - c0;
++                    o[k] = w0[i] * a[k] + w1[i] * b[k] + w2[i] * c[k] + w3[i] * d[k];
++                }
++            } else {
++                for (int64_t k = c0; k < c1; k++) {
++                    const int64_t i = k - c0;
++                    o[k] = w0[i] * in(t - 3, k) + w1[i] * in(t - 2, k) + w2[i] * in(t - 1, k) + w3[i] * in(t, k);
++                }
++            }
++        }
++    }
++}
++
++ggml_tensor * llm_build_delta_net_base::build_conv_fused(
++        llm_graph_input_rs * inp,
++        ggml_tensor *        conv_states_all,
++        ggml_tensor *        qkv_mixed,
++        ggml_tensor *        conv_kernel,
++        int64_t              conv_channels,
++        int                  il) {
++    GGML_ASSERT(cparams.n_rs_seq == 0 && "build_conv_fused keeps one state slot");
++    GGML_ASSERT(conv_kernel->ne[0] == 4 && conv_kernel->ne[1] == conv_channels);
++    GGML_ASSERT(qkv_mixed->ne[0] == conv_channels && qkv_mixed->nb[0] == sizeof(float));
++    GGML_ASSERT(qkv_mixed->type == GGML_TYPE_F32 && conv_kernel->type == GGML_TYPE_F32);
++    const auto * mctx_cur = inp->mctx;
++    const auto kv_head  = mctx_cur->get_head();
++    const int64_t n_seqs       = ubatch.n_seqs;
++    const int64_t n_seq_tokens = qkv_mixed->ne[1];
++    const int64_t K            = conv_kernel->ne[0];
++
++    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
++    conv_states = ggml_reshape_3d(ctx0, conv_states, K - 1, conv_channels, n_seqs);
++    cb(conv_states, "conv_states_reshaped", il);
++
++    ggml_tensor * args[3] = {conv_states, qkv_mixed, conv_kernel};
++    ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, n_seqs, 1, args, 3,
++                                       conv_fused_op, GGML_N_TASKS_MAX, nullptr);
++    cb(out, "conv_output_raw", il);
++
++    // new state: the last K-1 rows of [state ; qkv^T], from a concat of only the
++    // state and the last min(T, K-1) tokens
++    const int64_t n_tail = std::min<int64_t>(n_seq_tokens, K - 1);
++    ggml_tensor * tail = ggml_view_3d(ctx0, qkv_mixed, conv_channels, n_tail, n_seqs, qkv_mixed->nb[1],
++                                      qkv_mixed->nb[2], (n_seq_tokens - n_tail) * qkv_mixed->nb[1]);
++    ggml_tensor * small = ggml_concat(ctx0, conv_states, ggml_transpose(ctx0, tail), 0);
++    ggml_tensor * conv_state_last = ggml_view_3d(ctx0, small, K - 1, conv_channels, n_seqs, small->nb[1],
++                                                 small->nb[2], ggml_row_size(small->type, small->ne[0] - (K - 1)));
++    cb(conv_state_last, "conv_state_last", il);
++    const int64_t row_count = (K - 1) * conv_channels;
++    const size_t row_size = ggml_row_size(conv_states_all->type, row_count);
++    ggml_tensor * conv_state_update =
++        ggml_view_2d(ctx0, conv_states_all, row_count, n_seqs, conv_states_all->nb[1], kv_head * row_size);
++    ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_state_last, conv_state_update));
++    return out;
++}
++
+ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        ssm_states_all,
+diff --git a/src/models/models.h b/src/models/models.h
+index a55983c..9ccfebc 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -86,6 +86,18 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             int64_t              conv_channels,
+             int                  il);
+ 
++    // same result as ggml_ssm_conv(build_conv_state(...), conv_kernel) for a single
++    // state slot (n_rs_seq == 0), without building the concatenated, transposed
++    // conv input: one CPU pass reads the cached state and qkv_mixed directly.
++    // qkv_mixed: (qkv_dim, n_seq_tokens, n_seqs); returns (channels, n_seq_tokens, n_seqs)
++    ggml_tensor * build_conv_fused(
++            llm_graph_input_rs * inp,
++            ggml_tensor *        conv_states_all,
++            ggml_tensor *        qkv_mixed,
++            ggml_tensor *        conv_kernel,
++            int64_t              conv_channels,
++            int                  il);
++
+     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
+     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
+     ggml_tensor * build_recurrent_attn(
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 802f2e2..7bca361 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -394,15 +394,20 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     const int64_t conv_kernel_size = conv_kernel->ne[0];
+     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+ 
+-    ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
++    // one state slot: fused conv, no concatenated/transposed input (sllm-Lab patch 0003)
++    ggml_tensor * conv_output_proper = nullptr;
++    if (cparams.n_rs_seq == 0 && conv_kernel_size == 4) {
++        conv_output_proper = build_conv_fused(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
++    } else {
++        ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
++        conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
++        cb(conv_output_proper, "conv_output_raw", il);
++    }
+ 
+     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+     cb(state, "state_predelta", il);
+ 
+-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+-    cb(conv_output_proper, "conv_output_raw", il);
+-
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+     cb(conv_output_silu, "conv_output_silu", il);
+ 
