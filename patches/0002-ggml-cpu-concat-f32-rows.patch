@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Mon, 30 Nov 2026 16:12:13 +0800
+Subject: [PATCH] ggml-cpu: split concat_f32 rows across threads in 16-row
+ tiles
+
+The original kernel splits only over dim 2. For the Qwen3.5 Gated
+DeltaNet conv input (n_seqs = 1) one thread copied the whole transposed
+qkv view element by element with a 32 KiB stride: 73 ms per layer. Rows
+are now split into one contiguous block per thread and walked 16 rows at
+a time with i0 outermost: 19 ms per layer. Each output element is copied
+from the same source element as before.
+---
+ ggml/src/ggml-cpu/ops.cpp | 37 ++++++++++++++++++++++++-------------
+ 1 file changed, 24 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 7a73e13..4c4c9a4 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -2057,21 +2057,32 @@ static void ggml_compute_forward_concat_f32(
+ 
+     const float * x;
+ 
+-    // TODO: smarter multi-theading
+-    for (int i3 = 0; i3 < ne3; i3++) {
+-        for (int i2 = ith; i2 < ne2; i2 += nth) {
+-            for (int i1 = 0; i1 < ne1; i1++) {
+-                for (int i0 = 0; i0 < ne0; i0++) {
+-                    if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+-                        x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
+-                    } else {
+-                        x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
+-                    }
+-
+-                    float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++    // concat rows split per thread, 16-row tiles (sllm-Lab patch 0002)
++    const int64_t nr  = ne1*ne2*ne3;
++    const int64_t dr  = (nr + nth - 1)/nth;
++    const int64_t ir0 = dr*ith;
++    const int64_t ir1 = MIN(ir0 + dr, nr);
+ 
+-                    *y = *x;
++    for (int64_t irb = ir0; irb < ir1; irb += 16) {
++        const int64_t ire = MIN(irb + 16, ir1);
++        int64_t t1[16], t2[16], t3[16];
++        for (int64_t ir = irb; ir < ire; ir++) {
++            t3[ir - irb] = ir/(ne2*ne1);
++            t2[ir - irb] = (ir - t3[ir - irb]*ne2*ne1)/ne1;
++            t1[ir - irb] = ir - t3[ir - irb]*ne2*ne1 - t2[ir - irb]*ne1;
++        }
++        for (int64_t i0 = 0; i0 < ne0; i0++) {
++            for (int64_t r = 0; r < ire - irb; r++) {
++                const int64_t i1 = t1[r], i2 = t2[r], i3 = t3[r];
++                if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
++                    x = (const float *) ((const char *)src0->data + (i0       )*nb00 + (i1       )*nb01 + (i2       )*nb02 + (i3       )*nb03);
++                } else {
++                    x = (const float *) ((const char *)src1->data + (i0 - o[0])*nb10 + (i1 - o[1])*nb11 + (i2 - o[2])*nb12 + (i3 - o[3])*nb13);
+                 }
++
++                float * y = (float *)((char *)dst->data + i0*nb0 + i1*nb1 + i2*nb2 + i3*nb3);
++
++                *y = *x;
+             }
+         }
+     }
