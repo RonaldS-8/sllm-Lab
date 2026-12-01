@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Tue, 1 Dec 2026 10:26:26 +0800
+Subject: [PATCH] qwen35: decode delta-net updates the cached state in place
+
+For one decode token of one sequence (one state slot, scalar gate) the
+delta-net is one CPU custom op that reads the cached recurrent state and
+writes the new state back into the same cache row, instead of GET_ROWS
+(gather into a temporary), GATED_DELTA_NET (copy into its output, update)
+and CPY (write back). Each 64 KB head state is read and written once; with
+24 delta-net layers of 2 MB state that drops about 190 MB of copies per
+token. The dot and multiply-add follow ggml-cpu's NEON operation order, so
+on Arm the result is bit-identical to the GATED_DELTA_NET op.
+
+---
+ src/models/delta-net-base.cpp | 151 ++++++++++++++++++++++++++++++++++
+ src/models/models.h           |  16 ++++
+ src/models/qwen35.cpp         |  17 +++-
+ 3 files changed, 180 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 1c28f6e..f62b991 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -3,6 +3,9 @@
+ #include "llama-impl.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <cmath>
++#include <cstring>
++
+ // utility to get one slice from the third dimension
+ // input dim:  [x, y, c, b]
+ // output dim: [x, y, 1, b]
+@@ -691,3 +694,151 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+ 
+     return output;
+ }
++
++// gdn_dot = ggml_vec_dot_f32 and gdn_mad = ggml_vec_mad_f32 with the same
++// operation order as ggml-cpu (NEON: four FMA accumulators over 16 floats,
++// reduced (0+2, 1+3), then 0+1, then across lanes), so on Arm the result is
++// bit-identical to the CPU GATED_DELTA_NET op. Elsewhere: ggml's scalar path.
++#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
++#include <arm_neon.h>
++
++static inline float gdn_dot(const float * a, const float * b, int64_t n) {
++    const int64_t np = n & ~(int64_t) 15;
++    float32x4_t sum[4] = {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)};
++    for (int64_t i = 0; i < np; i += 16) {
++        for (int j = 0; j < 4; j++) {
++            sum[j] = vfmaq_f32(sum[j], vld1q_f32(a + i + 4 * j), vld1q_f32(b + i + 4 * j));
++        }
++    }
++    sum[0] = vaddq_f32(sum[0], sum[2]);
++    sum[1] = vaddq_f32(sum[1], sum[3]);
++    sum[0] = vaddq_f32(sum[0], sum[1]);
++    float s = vaddvq_f32(sum[0]);
++    for (int64_t i = np; i < n; i++) {
++        s += a[i] * b[i];
++    }
++    return s;
++}
++
++// y += x * v
++static inline void gdn_mad(float * y, const float * x, float v, int64_t n) {
++    const int64_t np = n & ~(int64_t) 15;
++    const float32x4_t vx = vdupq_n_f32(v);
++    for (int64_t i = 0; i < np; i += 4) {
++        vst1q_f32(y + i, vfmaq_f32(vld1q_f32(y + i), vld1q_f32(x + i), vx));
++    }
++    for (int64_t i = np; i < n; i++) {
++        y[i] += x[i] * v;
++    }
++}
++#else
++static inline float gdn_dot(const float * a, const float * b, int64_t n) {
++    double s = 0.0;
++    for (int64_t i = 0; i < n; i++) {
++        s += (double) (a[i] * b[i]);
++    }
++    return (float) s;
++}
++
++// y += x * v
++static inline void gdn_mad(float * y, const float * x, float v, int64_t n) {
++    for (int64_t i = 0; i < n; i++) {
++        y[i] += x[i] * v;
++    }
++}
++#endif
++
++// One decode token of GATED_DELTA_NET (scalar gate, one sequence) on the
++// cached state, in place. Sources: q, k, v, g, beta, the source state row
++// (whole cache, row picked by ids[0]), the destination state row (a view of
++// the cache at kv_head), ids (s_copy_main) and the zeroing of rs_z (only an
++// ordering dependency). Same math as the CPU GATED_DELTA_NET op: the state is
++// stored transposed, M[j][i] = S[i][j]; per row j of each head
++//   M[j] *= exp(g); delta = (v[j] - M[j].k) * beta; M[j] += delta * k;
++//   out[j] = M[j].q / sqrt(S_v)
++// Rows are independent, so each one is read and written once. Heads are
++// split across threads.
++static void gdn_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(userdata);
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * g    = dst->src[3];
++    const ggml_tensor * beta = dst->src[4];
++    const ggml_tensor * all  = dst->src[5];
++    const ggml_tensor * row  = dst->src[6];
++    const ggml_tensor * ids  = dst->src[7];
++
++    const int64_t S_v = v->ne[0];
++    const int64_t H   = v->ne[1];
++    const int64_t src_row = *(const int32_t *) ids->data;
++    GGML_ASSERT(src_row >= 0 && src_row < all->ne[1]);
++    const float * s_src = (const float *) ((const char *) all->data + src_row * all->nb[1]);
++    float *       s_dst = (float *) row->data;
++    const float scale = 1.0f / sqrtf((float) S_v);
++
++    const int64_t h0 = H * ith / nth, h1 = H * (ith + 1) / nth;
++    for (int64_t h = h0; h < h1; h++) {
++        const float * q_d = (const float *) ((const char *) q->data + (h % q->ne[1]) * q->nb[1]);
++        const float * k_d = (const float *) ((const char *) k->data + (h % k->ne[1]) * k->nb[1]);
++        const float * v_d = (const float *) ((const char *) v->data + h * v->nb[1]);
++        const float   eg  = expf(*(const float *) ((const char *) g->data + h * g->nb[1]));
++        const float   b_h = *(const float *) ((const char *) beta->data + h * beta->nb[1]);
++        float * o = (float *) ((char *) dst->data + h * dst->nb[1]);
++        float * s = s_dst + h * S_v * S_v;
++        if (s_src != s_dst) {
++            // a new or copied sequence: start from the source cell's state
++            memcpy(s, s_src + h * S_v * S_v, S_v * S_v * sizeof(float));
++        }
++        for (int64_t j = 0; j < S_v; j++) {
++            float * m = s + j * S_v;
++            for (int64_t i = 0; i < S_v; i++) {
++                m[i] *= eg;
++            }
++            const float delta = (v_d[j] - gdn_dot(m, k_d, S_v)) * b_h;
++            gdn_mad(m, k_d, delta, S_v);
++            o[j] = gdn_dot(m, q_d, S_v) * scale;
++        }
++    }
++}
++
++ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_in_place(
++        llm_graph_input_rs * inp,
++        ggml_tensor *        ssm_states_all,
++        ggml_tensor *        q,
++        ggml_tensor *        k,
++        ggml_tensor *        v,
++        ggml_tensor *        g,
++        ggml_tensor *        b,
++        int                  il) {
++    GGML_ASSERT(cparams.n_rs_seq == 0 && "build_recurrent_attn_in_place keeps one state slot");
++    const auto * mctx_cur = inp->mctx;
++    GGML_ASSERT(mctx_cur->get_n_rs() == 1 && ubatch.n_seqs == 1 && ubatch.n_seq_tokens == 1);
++
++    const int64_t S_v = v->ne[0];
++    const int64_t H_v = v->ne[1];
++    const int64_t n_embd_s = hparams.n_embd_s();
++    GGML_ASSERT(n_embd_s == S_v * S_v * H_v);
++    GGML_ASSERT(q->ne[0] == S_v && k->ne[0] == S_v && q->ne[1] == k->ne[1] && H_v % q->ne[1] == 0);
++    GGML_ASSERT(q->ne[2] == 1 && q->ne[3] == 1 && k->ne[2] == 1 && k->ne[3] == 1 && v->ne[2] == 1 && v->ne[3] == 1);
++    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H_v && b->ne[0] == 1 && b->ne[1] == H_v);
++    for (const ggml_tensor * t : {q, k, v, g, b, ssm_states_all}) {
++        GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
++    }
++
++    ggml_tensor * states = ggml_reshape_2d(ctx0, ssm_states_all, n_embd_s, ssm_states_all->ne[1]);
++
++    // clear the zero state first, as build_rs does (a no-op view when rs_z < 0)
++    const int32_t rs_z = mctx_cur->get_rs_z();
++    ggml_tensor * state_zero = ggml_view_1d(ctx0, states, n_embd_s * (rs_z >= 0), rs_z * states->nb[1] * (rs_z >= 0));
++    state_zero = ggml_scale_inplace(ctx0, state_zero, 0);
++    ggml_build_forward_expand(gf, state_zero);
++
++    ggml_tensor * state_row = ggml_view_1d(ctx0, states, n_embd_s, mctx_cur->get_head() * states->nb[1]);
++
++    ggml_tensor * args[9] = {q, k, v, g, b, states, state_row, inp->s_copy_main, state_zero};
++    ggml_tensor * output = ggml_custom_4d(ctx0, GGML_TYPE_F32, S_v, H_v, 1, 1, args, 9,
++                                          gdn_in_place_op, GGML_N_TASKS_MAX, nullptr);
++    cb(output, "attn_output", il);
++    return output;
++}
+diff --git a/src/models/models.h b/src/models/models.h
+index 9ccfebc..1cbe7c8 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -110,6 +110,22 @@ struct llm_build_delta_net_base : public llm_graph_context {
+             ggml_tensor *        b,
+             ggml_tensor *        s,
+             int                  il);
++
++    // same result as build_recurrent_attn(..., build_rs(...), il) for one decode
++    // token of one sequence (n_seq_tokens == 1, n_seqs == 1, one state slot,
++    // scalar gate), without the GET_ROWS gather and the CPY write-back: one CPU
++    // pass reads the cached state and updates it in place.
++    // q, k: (S_v, H_k, 1, 1); v: (S_v, H_v, 1, 1); g, b: (1, H_v, 1, 1)
++    // returns output: (S_v, H_v, 1, 1)
++    ggml_tensor * build_recurrent_attn_in_place(
++            llm_graph_input_rs * inp,
++            ggml_tensor *        ssm_states_all,
++            ggml_tensor *        q,
++            ggml_tensor *        k,
++            ggml_tensor *        v,
++            ggml_tensor *        g,
++            ggml_tensor *        b,
++            int                  il);
+ };
+ 
+ struct llm_build_rwkv6_base : public llm_graph_context {
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 7bca361..c9ccfe7 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -404,9 +404,16 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+         cb(conv_output_proper, "conv_output_raw", il);
+     }
+ 
+-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+-    state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
+-    cb(state, "state_predelta", il);
++    // one decode token of one sequence: the delta-net updates the cached state
++    // in place, no gather and write-back copies (sllm-Lab patch 0005)
++    const bool gdn_in_place = cparams.n_rs_seq == 0 && cparams.fused_gdn_ar && n_seq_tokens == 1 && n_seqs == 1 &&
++                              mctx_cur->get_n_rs() == 1;
++    ggml_tensor * state = nullptr;
++    if (!gdn_in_place) {
++        state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
++        state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
++        cb(state, "state_predelta", il);
++    }
+ 
+     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+     cb(conv_output_silu, "conv_output_silu", il);
+@@ -462,7 +469,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     cb(k_conv, "k_conv_predelta", il);
+     cb(v_conv, "v_conv_predelta", il);
+ 
+-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
++    ggml_tensor * output = gdn_in_place
++        ? build_recurrent_attn_in_place(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, il)
++        : build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
+ 
+     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
+     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
