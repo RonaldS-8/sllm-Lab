@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 2 Dec 2026 12:01:05 +0800
+Subject: [PATCH] ggml-cpu: split-KV flash attention for up to 4 query rows
+
+The split-KV path (each thread takes a slice of the KV for all heads, the
+partials are reduced afterwards) was used for one query row only. With 2-4
+rows (speculative verification) every (row, head) pair re-read the whole
+KV. Rows are now head*neq1 + token, each computed exactly as a single-row
+decode with the same KV chunks.
+---
+ ggml/src/ggml-cpu/common.h   |  5 +++++
+ ggml/src/ggml-cpu/ggml-cpu.c |  5 ++++-
+ ggml/src/ggml-cpu/ops.cpp    | 21 +++++++++++++--------
+ 3 files changed, 22 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/common.h b/ggml/src/ggml-cpu/common.h
+index abbadc3..8583698 100644
+--- a/ggml/src/ggml-cpu/common.h
++++ b/ggml/src/ggml-cpu/common.h
+@@ -9,6 +9,11 @@
+ #define GGML_FA_TILE_Q  64
+ #define GGML_FA_TILE_KV 64
+ 
++// up to this many query rows per head (decode, speculative verification) the
++// KV is split across threads, so each thread keeps its KV slice in cache for
++// all heads and tokens
++#define GGML_FA_SPLIT_KV_MAX_Q 4
++
+ #ifdef __cplusplus
+ 
+ #include <utility>
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 9f91d83..15eafbc 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3008,8 +3008,11 @@ struct ggml_cplan ggml_graph_plan(
+ 
+                         // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
++                        // rows = heads * query rows (up to GGML_FA_SPLIT_KV_MAX_Q, speculative verification)
++                        const int64_t neq1 = node->src[0]->ne[1];
++                        const int64_t n_rows = neq2 * (neq1 <= GGML_FA_SPLIT_KV_MAX_Q ? neq1 : 1);
+                         size_t n_chunks = n_tasks;
+-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
++                        size_t decode   = sizeof(float)*(n_rows*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+ 
+                         cur += MAX(prefill, decode);
+                     } break;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 4c4c9a4..89fe37a 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9469,7 +9469,8 @@ static void ggml_flash_attn_ext_reduce_partials(
+     const int64_t DK        = k->ne[0];
+     const int64_t DV        = v->ne[0];
+     const int64_t nek1      = k->ne[1];
+-    const int64_t n_q_heads = q->ne[2];
++    const int64_t n_q       = q->ne[1];
++    const int64_t n_q_heads = q->ne[2] * n_q;  // rows: q_head*n_q + iq1
+ 
+     const int ith = params->ith;
+     const int nth = params->nth;
+@@ -9521,8 +9522,10 @@ static void ggml_flash_attn_ext_reduce_partials(
+             const float S_inv = 1.0f / S_final;
+             ggml_vec_scale_f32(DV, VKQ_final, S_inv);
+         }
+-        // iq1=0, iq3=0 for decode
+-        memcpy((char *) dst->data + (0*ne2*ne1 + q_head + 0*ne1)*nb1, VKQ_final, nb1);
++        // row = head*n_q + iq1 -> dst (i1 = head, i2 = iq1), iq3 = 0
++        const int64_t head = q_head / n_q;
++        const int64_t iq1  = q_head % n_q;
++        memcpy((char *) dst->data + (0*ne2*ne1 + head + iq1*ne1)*nb1, VKQ_final, nb1);
+     }
+ }
+ 
+@@ -9575,12 +9578,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     const bool use_ref = params->use_ref;
+ 
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
++    const bool use_split_kv_path = !use_ref && (neq1 <= GGML_FA_SPLIT_KV_MAX_Q && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
+     if (use_split_kv_path) {
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+ 
+-        // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
++        // Partials buffer layout: [row][kv_chunk][M, S, VKQ], row = q_head*neq1 + iq1
+         const int64_t partial_size  = 2 + DV;
+         float *       partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
+ 
+@@ -9590,14 +9593,16 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         const int64_t partial_stride = nth * partial_size;
+         float *       chunk_partials = partials_base + ith * partial_size;
+ 
++        // each token of a row runs exactly as a single-token decode would
++        const int64_t n_rows = neq2 * neq1;
+         if (ic_start < nek1) {
+-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
++            for (int64_t row = 0; row < n_rows; row++) {
+                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+-                    params, dst, q_head, q_head + 1, ic_start, ic_end,
++                    params, dst, row, row + 1, ic_start, ic_end,
+                     chunk_partials, partial_stride);
+             }
+         } else {
+-            for (int64_t q_head = 0; q_head < neq2; q_head++) {
++            for (int64_t q_head = 0; q_head < n_rows; q_head++) {
+                 float * q_partials = chunk_partials + q_head * partial_stride;
+                 q_partials[0] = -INFINITY;  // M
+                 q_partials[1] = 0.0f;       // S
