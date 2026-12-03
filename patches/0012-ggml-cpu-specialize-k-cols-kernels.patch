@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 2 Dec 2026 13:43:37 +0800
+Subject: [PATCH] ggml-cpu: specialize the 1-4 column Q4_K/Q6_K kernels per
+ column count
+
+With the column count a runtime value the per-column accumulator arrays
+were indexed in loops the compiler could not unroll, so they lived on the
+stack: verifying 2 tokens got slower than the 0007 kernel. The helpers
+are now always inlined and called with a constant count (1-4).
+---
+ ggml/src/ggml-cpu/arch/arm/quants.c | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
+index 2fb5ef1..9c9327b 100644
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -2338,7 +2338,7 @@ static inline svuint32_t ggml_decode_q4scales_and_mins_for_mmla(const uint32_t *
+ // integer, so order does not matter) and the float updates are those of the
+ // nrc == 1 NEON branch of ggml_vec_dot_q4_K_q8_K, so each result is
+ // bit-identical to a separate nrc == 1 call. s[c*bs] = x . y_c.
+-static void ggml_vec_dot_q4_K_q8_K_1xn(int nb, const block_q4_K * GGML_RESTRICT x,
++static inline __attribute__((always_inline)) void ggml_vec_dot_q4_K_q8_K_1xn(int nb, const block_q4_K * GGML_RESTRICT x,
+         const void * GGML_RESTRICT vy, size_t by, int nc, float * GGML_RESTRICT s, size_t bs) {
+     static const uint32_t kmask1 = 0x3f3f3f3f;
+     static const uint32_t kmask2 = 0x0f0f0f0f;
+@@ -2414,7 +2414,14 @@ static void ggml_vec_dot_q4_K_q8_K_1xn(int nb, const block_q4_K * GGML_RESTRICT
+ void ggml_vec_dot_q4_K_q8_K_cols(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+         const void * GGML_RESTRICT vy, size_t by, int nc) {
+     assert(n % QK_K == 0);
+-    ggml_vec_dot_q4_K_q8_K_1xn(n / QK_K, (const block_q4_K *) vx, vy, by, nc, s, bs);
++    // a constant column count per call keeps the accumulators in registers
++    const block_q4_K * x = (const block_q4_K *) vx;
++    switch (nc) {
++        case 1:  ggml_vec_dot_q4_K_q8_K_1xn(n / QK_K, x, vy, by, 1, s, bs); break;
++        case 2:  ggml_vec_dot_q4_K_q8_K_1xn(n / QK_K, x, vy, by, 2, s, bs); break;
++        case 3:  ggml_vec_dot_q4_K_q8_K_1xn(n / QK_K, x, vy, by, 3, s, bs); break;
++        default: ggml_vec_dot_q4_K_q8_K_1xn(n / QK_K, x, vy, by, 4, s, bs); break;
++    }
+ }
+ #endif
+ 
+@@ -3069,7 +3076,7 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ // update are those of the nrc == 1 AArch64 branch of ggml_vec_dot_q6_K_q8_K,
+ // so each result is bit-identical to a separate nrc == 1 call.
+ // s[c*bs] = x . y_c.
+-static void ggml_vec_dot_q6_K_q8_K_1xn(int nb, const block_q6_K * GGML_RESTRICT x,
++static inline __attribute__((always_inline)) void ggml_vec_dot_q6_K_q8_K_1xn(int nb, const block_q6_K * GGML_RESTRICT x,
+         const void * GGML_RESTRICT vy, size_t by, int nc, float * GGML_RESTRICT s, size_t bs) {
+     GGML_ASSERT(nc >= 1 && nc <= 4);
+     const block_q8_K * GGML_RESTRICT y[4];
+@@ -3151,7 +3158,14 @@ static void ggml_vec_dot_q6_K_q8_K_1xn(int nb, const block_q6_K * GGML_RESTRICT
+ void ggml_vec_dot_q6_K_q8_K_cols(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx,
+         const void * GGML_RESTRICT vy, size_t by, int nc) {
+     assert(n % QK_K == 0);
+-    ggml_vec_dot_q6_K_q8_K_1xn(n / QK_K, (const block_q6_K *) vx, vy, by, nc, s, bs);
++    // a constant column count per call keeps the accumulators in registers
++    const block_q6_K * x = (const block_q6_K *) vx;
++    switch (nc) {
++        case 1:  ggml_vec_dot_q6_K_q8_K_1xn(n / QK_K, x, vy, by, 1, s, bs); break;
++        case 2:  ggml_vec_dot_q6_K_q8_K_1xn(n / QK_K, x, vy, by, 2, s, bs); break;
++        case 3:  ggml_vec_dot_q6_K_q8_K_1xn(n / QK_K, x, vy, by, 3, s, bs); break;
++        default: ggml_vec_dot_q6_K_q8_K_1xn(n / QK_K, x, vy, by, 4, s, bs); break;
++    }
+ }
+ #endif
+ 

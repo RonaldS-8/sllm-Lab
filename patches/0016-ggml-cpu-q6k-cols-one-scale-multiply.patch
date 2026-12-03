@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Thu, 3 Dec 2026 15:30:00 +0800
+Subject: [PATCH] ggml-cpu: one scale multiply per 4 sub-blocks in the 1-4
+ column Q6_K kernel
+
+The multi-column Q6_K kernel (0010/0012) applied each 16-value scale with
+a lane multiply-accumulate per column, 16 per 256-value block chained on
+one accumulator; with 2 or more columns these 32-bit multiplies cost
+about as much as the dot products. Pairwise adds now reduce 4 dot
+products to the 4 sub-block sums first, so one multiply by the 4 scales
+replaces 4 multiply-accumulates. All sums are integer, so every result
+stays bit-identical to the M=1 kernel; M=1 is unchanged. The same change
+to the Q4_K kernel was slower at 4 columns and is not made.
+---
+ ggml/src/ggml-cpu/arch/arm/quants.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/arch/arm/quants.c b/ggml/src/ggml-cpu/arch/arm/quants.c
+index 9c9327b..8cc975f 100644
+--- a/ggml/src/ggml-cpu/arch/arm/quants.c
++++ b/ggml/src/ggml-cpu/arch/arm/quants.c
+@@ -3120,11 +3120,13 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_q6_K_q8_K_1xn(int
+             const int8x16_t v3 = vreinterpretq_s8_u8(vsliq_n_u8(lb.val[3], hi1, 4));
+             const int32x4_t s_v = sc[2*j];
+             for (int c = 0; c < nc; ++c) {
++                // lane k of q = the integer dot product of the k-th 16 values,
++                // so one multiply applies the 4 scales (integer, exact)
+                 const ggml_int8x16x4_t a = ggml_vld1q_s8_x4(y[c][i].qs + 128*j);
+-                int32x4_t t = vmlaq_laneq_s32(acc[c], ggml_vdotq_s32(vzero, v0, a.val[0]), s_v, 0);
+-                t = vmlaq_laneq_s32(t, ggml_vdotq_s32(vzero, v1, a.val[1]), s_v, 1);
+-                t = vmlaq_laneq_s32(t, ggml_vdotq_s32(vzero, v2, a.val[2]), s_v, 2);
+-                acc[c] = vmlaq_laneq_s32(t, ggml_vdotq_s32(vzero, v3, a.val[3]), s_v, 3);
++                const int32x4_t q = vpaddq_s32(
++                    vpaddq_s32(ggml_vdotq_s32(vzero, v0, a.val[0]), ggml_vdotq_s32(vzero, v1, a.val[1])),
++                    vpaddq_s32(ggml_vdotq_s32(vzero, v2, a.val[2]), ggml_vdotq_s32(vzero, v3, a.val[3])));
++                acc[c] = vmlaq_s32(acc[c], q, s_v);
+             }
+ 
+             const int8x16_t w0 = vreinterpretq_s8_u8(vsriq_n_u8(lo0, lb.val[0], 4));
+@@ -3134,10 +3136,10 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_q6_K_q8_K_1xn(int
+             const int32x4_t s_w = sc[2*j + 1];
+             for (int c = 0; c < nc; ++c) {
+                 const ggml_int8x16x4_t b = ggml_vld1q_s8_x4(y[c][i].qs + 128*j + 64);
+-                int32x4_t t = vmlaq_laneq_s32(acc[c], ggml_vdotq_s32(vzero, w0, b.val[0]), s_w, 0);
+-                t = vmlaq_laneq_s32(t, ggml_vdotq_s32(vzero, w1, b.val[1]), s_w, 1);
+-                t = vmlaq_laneq_s32(t, ggml_vdotq_s32(vzero, w2, b.val[2]), s_w, 2);
+-                acc[c] = vmlaq_laneq_s32(t, ggml_vdotq_s32(vzero, w3, b.val[3]), s_w, 3);
++                const int32x4_t q = vpaddq_s32(
++                    vpaddq_s32(ggml_vdotq_s32(vzero, w0, b.val[0]), ggml_vdotq_s32(vzero, w1, b.val[1])),
++                    vpaddq_s32(ggml_vdotq_s32(vzero, w2, b.val[2]), ggml_vdotq_s32(vzero, w3, b.val[3])));
++                acc[c] = vmlaq_s32(acc[c], q, s_w);
+             }
+         }
+         for (int c = 0; c < nc; ++c) {
