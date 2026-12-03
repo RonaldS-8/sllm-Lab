@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Thu, 3 Dec 2026 11:30:00 +0800
+Subject: [PATCH] common: warm up with a 32-token batch when RKNPU is present
+
+A backend registered as RKNPU takes batches of at least 32 tokens only, so
+the default two-token warm-up never reaches it and its one-off setup lands
+in the first real prefill, about 3-4 s on Qwen3.5-4B. Pad the warm-up
+batch to 32 tokens when that backend is registered.
+---
+ common/common.cpp | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/common/common.cpp b/common/common.cpp
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1520,5 +1520,11 @@
+         if (llama_model_has_decoder(model)) {
+             tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
++            // RKNPU runs prefill batches of >= 32 tokens only: warm up with one so
++            // its one-off setup happens here and not in the first request
++            if (ggml_backend_reg_by_name("RKNPU") != nullptr && tmp.size() < 32 && params.n_batch >= 32 &&
++                llama_n_ctx(lctx) >= 32) {
++                tmp.resize(32, tmp.back());
++            }
+             common_batch batch = common_batch_get_one(lctx, tmp);
+             std::vector<float> zeros;
+             common_batch_set_zero_state(batch, model, zeros);
