@@ -1,102 +1,84 @@
-# sllm-Lab：RK3588 上的 llama.cpp 加速补丁
+<div align="center">
+
+# sllm-Lab
+
+**RK3588 端侧大模型推理：llama.cpp 加速补丁**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![llama.cpp](https://img.shields.io/badge/llama.cpp-b11655-orange.svg)](https://github.com/ggml-org/llama.cpp/tree/47f5a64ae12833b9092c6c47b54aa9f310c4f6f1)
+[![Platform](https://img.shields.io/badge/platform-RK3588%20%7C%20x86-lightgrey.svg)](#性能)
+[![Model](https://img.shields.io/badge/model-Qwen3.5--4B-green.svg)](https://huggingface.co/Qwen/Qwen3.5-4B)
+
+[性能](#性能) ·
+[快速开始](#快速开始) ·
+[补丁列表](#补丁列表) ·
+[获取完整框架](#获取完整框架) ·
+[参与贡献](#参与贡献) ·
+[许可证](#许可证)
+
+</div>
+
+---
 
 我们在 RK3588（4×A76 + 4×A55、Mali-G610、3 核 NPU）上做 CPU、GPU、
-NPU 统一调度的端侧推理框架，模型为 Qwen3.5-4B Q4_K_M。本库公开其中
-对 llama.cpp 本身的改进：ARM CPU 内核、Qwen3.5 的 DeltaNet 层、
-MTP 投机解码，以及一组 x86 AVX-VNNI 内核。这些是框架中可开源的部分；
-NPU/GPU 后端等闭源部分不在本库。
+NPU 统一调度的端侧推理框架，只存一份 Q4 GGUF 模型。**sllm-Lab 是这个
+框架中可开源的部分**：对 llama.cpp 本身的改进，可以单独应用到上游
+llama.cpp。NPU/GPU 加速等闭源部分不在本库。
 
-- 基于 llama.cpp b11655（提交 `47f5a64`），补丁按编号顺序应用。
-- 许可证 MIT，与 llama.cpp 相同。
+## 亮点
 
-## 效果
+- **预填充约 115 tok/s**：完整框架在 RK3588 上跑 Qwen3.5-4B Q4_K_M，
+  是原生 CPU llama.cpp 的 6.7 倍、原生 RKLLM 的 2.1 倍。
+- **出字最高约 8.2 tok/s**：用模型自带的 MTP 头做投机解码，不需要另一个
+  草稿模型，比原生 llama.cpp 快 22–28%，约为 RKLLM 的 2 倍。
+- **一份模型**：直接用 GGUF，不需要另转 `.rkllm`。
+- **结果可核对**：大部分 CPU 内核改动与原实现逐位一致，每个补丁都写明
+  是否改变输出。
 
-完整框架预填充约 **115 tok/s**，是原生 CPU llama.cpp 的 6.7 倍；出字
-最高约 **8.2 tok/s**，比原生 llama.cpp 快 22–28%，约为原生 RKLLM 的
-2 倍。预填充靠的是闭源的 NPU/GPU 部分，本库不含。
+## 性能
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)"
+            srcset="docs/images/prefill-dark.svg">
+    <img alt="预填充速度对比" src="docs/images/prefill-light.svg" width="760">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)"
+            srcset="docs/images/decode-dark.svg">
+    <img alt="出字速度对比" src="docs/images/decode-light.svg" width="760">
+  </picture>
+</p>
+
+Qwen3.5-4B Q4_K_M，正点原子 ATK-DLRK3588，单位 tok/s：
 
 | 方案 | 预填充 pp512 | 出字 tg128 | MTP 投机，猜 1 个 |
-|---|---|---|---|
-| 我们的框架（完整） | 114.0–115.9 | 7.03 | 7.85–8.18 |
+|---|---:|---:|---:|
+| **sllm 完整框架** | **114.0–115.9** | **7.03** | **7.85–8.18** |
 | 原生 llama.cpp b11655，CPU | 17.25 | 6.41 | 5.30 |
-| 原生 RKLLM 1.3.1，NPU W8A8 | 47.2–50.4（1024 token） | 3.54–3.67 | — |
+| 原生 RKLLM 1.3.1，NPU W8A8 | 47.2–50.4 ¹ | 3.54–3.67 | — ² |
 
-单位 tok/s。
+¹ 输入 1024 token；同为 1024 token 时 sllm 为 104–105。
+² RKLLM 1.3.1 上投机解码不可用。
 
-- 同为 1024 token 时，我们的预填充为 104–105 tok/s，是 RKLLM 的
-  2.1 倍，且不需要另转一份 `.rkllm` 模型。
-- 上下文 512 时出字：我们 6.70，原生 llama.cpp 6.12。
-- MTP 用 Qwen3.5 自带的 MTP 头：同一段提示（p1）我们 7.85，原生
-  llama.cpp 5.30；3 段提示的接受率 79–88%，速度随提示内容变化。
-  RKLLM 1.3.1 上投机解码不可用。
-- 精度：与纯 CPU 输出的平均 KL 散度 0.0245，top-1 一致 95.0%，
-  4 块困惑度与纯 CPU 持平。
-- 稳定性：20 轮连续压测 20/20。
-- 首次请求（406 token 提示）预填充 4.61–4.69 s。
-- 只打本库补丁、不带闭源部分时，速度低于上表；上表是完整框架的数字。
+- 上下文 512 时出字：sllm 6.70，原生 llama.cpp 6.12。
+- MTP：同一段提示（p1）sllm 7.85，原生 llama.cpp 5.30；3 段提示的接受率
+  79–88%，速度随提示内容变化。
+- 精度：与纯 CPU 输出的平均 KL 散度 0.0245，top-1 一致 95.0%，4 块困惑度
+  与纯 CPU 持平。
+- 稳定性：20 轮连续压测 20/20；首次请求（406 token 提示）预填充
+  4.61–4.69 s。
+- 表中第一行是完整框架（含闭源部分）的数字；只打本库补丁时速度低于此。
 
-## 补丁
-
-ARM、Qwen3.5 与投机解码（`patches/`）：
-
-| 补丁 | 内容 | 结果是否逐位不变 |
-|---|---|---|
-| 0002 | `concat_f32` 按行分线程（DeltaNet 卷积输入 73→19 ms/层） | 是 |
-| 0003 | qwen35：DeltaNet 卷积融合，不再拼接转置后的输入 | 是 |
-| 0004 | 调度器：无权重的算子也可由加速后端经 `offload_op` 认领 | 无加速后端时无变化 |
-| 0005 | qwen35：出字时 DeltaNet 状态在缓存里原地更新 | 是（Arm） |
-| 0006 | AArch64 更快的 Q6_K 点积（18.6→21.4 GB/s） | 是 |
-| 0007、0010、0012、0016 | Q4_K/Q6_K 一行权重解包一次供 1–4 列（投机验证） | 是 |
-| 0008、0018 | qwen35：投机模式下也原地更新、融合卷积，快照直写 | 逐 token 计算不变 |
-| 0009 | 注意力 2–4 行也按 KV 分段 | 与单 token 算法一致 |
-| 0011 | MTP 草稿头只算前 `LLAMA_MTP_HEAD_ROWS` 个词（默认 131072） | 输出文本不变 |
-| 0013 | 有 RKNPU 后端时用 32 token 热身 | 无该后端时无变化 |
-| 0014 | MTP 补算与下一次起草合成一张图 | 输出文本不变 |
-| 0017 | 默认每步猜 1 个（上游默认 3） | 输出文本不变 |
-
-编号 0001（NPU 后端注册）与 0015（已放弃）不在本库。
-
-x86（`patches/x86/`，基于 b11655 与 2026-11-25 的 master 均可应用）：
-没有 AVX-512 的 Intel CPU 上 Q4_K_M 预填充约 +46%，结果逐字节不变，
-详见 [patches/x86/README.md](patches/x86/README.md)。
-
-## 使用
-
-```sh
-git clone https://github.com/ggml-org/llama.cpp
-cd llama.cpp && git checkout 47f5a64
-for p in /path/to/sllm-Lab/patches/0*.patch; do git apply "$p"; done
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 4 --target llama-bench llama-speculative-simple
-```
-
-ARM 补丁与 x86 补丁互不依赖，可只打其中一组。
-
-MTP 投机解码（Qwen3.5 自带 MTP 头，不需要另一个草稿模型）：
-
-```sh
-./build/bin/llama-speculative-simple -m Qwen3.5-4B-Q4_K_M.gguf \
-    -f prompt.txt -n 256 -t 4 -C f0 --temp 0 --top-k 1 \
-    --spec-type draft-mtp
-```
-
-`llama-server` 接受同样的 `--spec-type` 参数；本页的数字都用
-`llama-speculative-simple` 测得。
-
-| 环境变量 | 作用 |
-|---|---|
-| `LLAMA_MTP_HEAD_ROWS=n` | 草稿头只算前 n 个词，默认 131072，0 为全部 |
-| `LLAMA_MTP_FUSE_CATCHUP=0\|1` | MTP 补算并入下一次起草，适用时默认开 |
-| `--spec-draft-n-max n` | 每步猜几个，默认 1 |
-
-## 测试方法
-
-板子正点原子 ATK-DLRK3588（RK3588，4×A76 + 4×A55，8 GB LPDDR4X，
-实测纯读约 22 GB/s），Debian 13，桌面 UI 停掉；模型 Qwen3.5-4B Q4_K_M
-（一份 GGUF）。
+<details>
+<summary>测试条件</summary>
 
 | 项 | 条件 |
 |---|---|
+| 板子 | ATK-DLRK3588，8 GB LPDDR4X（纯读约 22 GB/s），Debian 13，桌面 UI 停掉 |
 | 线程 | `-t 4 -C f0`（4 个 A76） |
 | NPU / GPU | NPU 600 MHz，GPU 上限 1 GHz |
 | 预填充、出字 | `llama-bench -p 512 -n 128 -d 0,512 -r 3` |
@@ -104,15 +86,131 @@ MTP 投机解码（Qwen3.5 自带 MTP 头，不需要另一个草稿模型）：
 | | `--spec-type draft-mtp --spec-draft-n-max 1` |
 | MTP 提示 | 一篇中文文档：p1 前 1500 字节（406 token）、p2 第 120–400 行、 |
 | | p3 第 30–119 行，各跑 1 次 |
-| 日期 | 我们的框架与原生 llama.cpp：2026-12-07，同一块板 |
-| | 原生 RKLLM：2026-11-26，同一块板，输入 1024 token |
+| 日期 | sllm 与原生 llama.cpp：2026-12-07；原生 RKLLM：2026-11-26 |
 
-- 贪心采样下，投机解码的每个 token 都由主模型验证；但 2 个 token 的
-  验证批与逐 token 在 CPU 上不保证逐位一致，个别接近平票的位置会走向
-  不同的文本，精度不变。
-- 数字只在这一块板子上测过；温度、后台负载（例如桌面 UI 占用内存）
-  会让出字慢几个百分点。
+贪心采样下投机解码的每个 token 都由主模型验证；但 2 个 token 的验证批与
+逐 token 在 CPU 上不保证逐位一致，个别接近平票的位置会走向不同的文本，
+精度不变。数字只在这一块板子上测过，温度与后台负载会让出字慢几个百分点。
+
+</details>
+
+## 快速开始
+
+### 环境
+
+- llama.cpp 提交 `47f5a64`（b11655）的源码；
+- CMake 3.18+、GCC/Clang；
+- ARM 补丁面向 AArch64（RK3588 等），x86 补丁面向有 AVX-VNNI、
+  没有 AVX-512 的 Intel CPU。两组互不依赖。
+
+### 应用补丁并编译
+
+```sh
+git clone https://github.com/ggml-org/llama.cpp
+git clone https://github.com/RonaldS-8/sllm-Lab
+cd llama.cpp
+git checkout 47f5a64ae12833b9092c6c47b54aa9f310c4f6f1
+for p in ../sllm-Lab/patches/0*.patch; do git apply "$p"; done
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 4 --target llama-bench llama-speculative-simple
+```
+
+x86 补丁换成 `../sllm-Lab/patches/x86/*.patch`。
+
+### 运行 MTP 投机解码
+
+Qwen3.5 自带 MTP 头，一个 GGUF 即可：
+
+```sh
+./build/bin/llama-speculative-simple -m Qwen3.5-4B-Q4_K_M.gguf \
+    -f prompt.txt -n 256 -t 4 -C f0 --temp 0 --top-k 1 \
+    --spec-type draft-mtp
+```
+
+`llama-server` 接受同样的 `--spec-type` 参数；本页数字均用
+`llama-speculative-simple` 测得。
+
+| 参数 / 环境变量 | 作用 | 默认 |
+|---|---|---|
+| `LLAMA_MTP_HEAD_ROWS=n` | 草稿头只算前 n 个词，0 为全部 | 131072 |
+| `LLAMA_MTP_FUSE_CATCHUP=0\|1` | MTP 补算并入下一次起草 | 适用时开 |
+| `--spec-draft-n-max n` | 每步猜几个 token | 1 |
+
+取值非法时程序报错退出，不会悄悄改用默认值。
+
+## 补丁列表
+
+### ARM、Qwen3.5 与投机解码（`patches/`）
+
+| 补丁 | 内容 | 输出 |
+|---|---|---|
+| 0002 | `concat_f32` 按行分线程（73→19 ms/层） | 逐位不变 |
+| 0003 | qwen35：DeltaNet 卷积融合 | 逐位不变 |
+| 0004 | 调度器：无权重算子可由加速后端认领 | 无加速后端时无变化 |
+| 0005 | qwen35：出字时 DeltaNet 状态原地更新 | 逐位不变（Arm） |
+| 0006 | AArch64 更快的 Q6_K 点积（18.6→21.4 GB/s） | 逐位不变 |
+| 0007、0010、0012、0016 | Q4_K/Q6_K 一行权重供 1–4 列 | 逐位不变 |
+| 0008、0018 | qwen35：投机模式下原地更新与融合卷积 | 逐 token 计算不变 |
+| 0009 | 注意力 2–4 行按 KV 分段 | 与单 token 一致 |
+| 0011 | MTP 草稿头只算前 N 个词 | 输出文本不变 |
+| 0013 | 有 RKNPU 后端时 32 token 热身 | 无该后端时无变化 |
+| 0014 | MTP 补算与下一次起草合并 | 输出文本不变 |
+| 0017 | 默认每步猜 1 个（上游默认 3） | 输出文本不变 |
+
+编号 0001 与 0015 不在本库。补丁按编号顺序应用。
+
+### x86（`patches/x86/`）
+
+没有 AVX-512 的 Intel CPU 上，Q4_K_M 预填充约 +46%，结果逐字节不变；
+在 b11655 与 2026-11-25 的 master 上都能应用。详见
+[patches/x86/README.md](patches/x86/README.md)。
+
+## 仓库结构
+
+```text
+sllm-Lab/
+├── patches/           ARM、Qwen3.5、投机解码补丁（git format-patch）
+│   └── x86/           x86 AVX-VNNI / F16 内核补丁及说明
+├── docs/images/       README 用图
+├── .github/           Issue 与 PR 模板
+├── CONTRIBUTING.md    贡献规范
+└── LICENSE            MIT
+```
+
+## 获取完整框架
+
+本库只含可开源的部分。需要完整框架（含 NPU/GPU 加速，预填充约
+115 tok/s）用于评估、测速或商用，可以：
+
+- 提 Issue，选择"获取完整框架 / 商务合作"模板，写明用途、硬件与模型；
+- 或发邮件到 song.s.z@outlook.com。
+
+完整框架以二进制交付，附测速接口与说明，便于在你的板子上复现上面的
+数字。
+
+## 参与贡献
+
+欢迎提交 Issue 和 Pull Request。提交前请先读
+[CONTRIBUTING.md](CONTRIBUTING.md)，要点如下：
+
+- **Issue**：用模板分类提交（缺陷、性能、功能建议、获取完整框架），
+  写清楚板子与 CPU、系统与内核、llama.cpp 提交号、打了哪些补丁、完整
+  命令和日志。
+  性能问题请附测试条件。一个 Issue 只说一件事。
+- **Pull Request**：
+  - 一个 PR 只做一个改动，对应一个补丁文件；
+  - 补丁用 `git format-patch` 基于 `47f5a64` 生成，编号接在现有补丁之后；
+  - 说明是否改变输出（逐位不变，或给出困惑度 / KL 散度），并附改动前后
+    的速度与测试条件；
+  - 非法输入要明确报错，不允许悄悄回退到默认值。
+- 安全问题请不要公开提 Issue，请在本库 Security 页面用
+  "Report a vulnerability" 私下报告。
+
+## 许可证
+
+本库以 [MIT](LICENSE) 许可证发布。补丁修改的 llama.cpp / ggml 同为 MIT，
+版权归 The ggml authors。提交到本库的贡献同样按 MIT 许可证发布。
 
 ## 贡献者
 
-RonaldS-8、lyy26299、Cyh28。
+RonaldS-8 · lyy26299 · Cyh28

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="344" viewBox="0 0 760 344" font-family="-apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" role="img" aria-label="出字速度（越长越好）">
+<rect width="760" height="344" fill="#ffffff"/>
+<text x="24" y="34" font-size="20" font-weight="600" fill="#191919">出字速度（越长越好）</text>
+<text x="24" y="58" font-size="13" fill="#666666">Qwen3.5-4B Q4_K_M · RK3588 · 4×A76 · MTP 为 256 token 续写</text>
+<line x1="230.0" y1="72" x2="230.0" y2="298" stroke="#e6e6e6" stroke-width="1"/>
+<text x="230.0" y="316" font-size="12" text-anchor="middle" fill="#666666">0</text>
+<line x1="314.4" y1="72" x2="314.4" y2="298" stroke="#e6e6e6" stroke-width="1"/>
+<text x="314.4" y="316" font-size="12" text-anchor="middle" fill="#666666">2</text>
+<line x1="398.9" y1="72" x2="398.9" y2="298" stroke="#e6e6e6" stroke-width="1"/>
+<text x="398.9" y="316" font-size="12" text-anchor="middle" fill="#666666">4</text>
+<line x1="483.3" y1="72" x2="483.3" y2="298" stroke="#e6e6e6" stroke-width="1"/>
+<text x="483.3" y="316" font-size="12" text-anchor="middle" fill="#666666">6</text>
+<line x1="567.8" y1="72" x2="567.8" y2="298" stroke="#e6e6e6" stroke-width="1"/>
+<text x="567.8" y="316" font-size="12" text-anchor="middle" fill="#666666">8</text>
+<text x="218" y="105.0" font-size="14" font-weight="600" text-anchor="end" fill="#191919">sllm，MTP 投机</text>
+<path d="M230,89.0 h341.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-341.4 z" fill="#257de0"/>
+<text x="583.4" y="105.0" font-size="14" font-weight="600" fill="#191919">7.85–8.18</text>
+<text x="218" y="149.0" font-size="14" font-weight="600" text-anchor="end" fill="#191919">sllm，逐 token</text>
+<path d="M230,133.0 h292.8 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-292.8 z" fill="#257de0"/>
+<text x="534.8" y="149.0" font-size="14" font-weight="600" fill="#191919">7.03</text>
+<text x="218" y="193.0" font-size="14" font-weight="400" text-anchor="end" fill="#191919">原生 llama.cpp，CPU</text>
+<path d="M230,177.0 h266.6 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-266.6 z" fill="#8c8c8c"/>
+<text x="508.6" y="193.0" font-size="14" font-weight="400" fill="#191919">6.41</text>
+<text x="218" y="237.0" font-size="14" font-weight="400" text-anchor="end" fill="#191919">原生 llama.cpp，MTP</text>
+<path d="M230,221.0 h219.8 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-219.8 z" fill="#8c8c8c"/>
+<text x="461.8" y="237.0" font-size="14" font-weight="400" fill="#191919">5.30</text>
+<text x="218" y="281.0" font-size="14" font-weight="400" text-anchor="end" fill="#191919">原生 RKLLM，NPU</text>
+<path d="M230,265.0 h148.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-148.4 z" fill="#8c8c8c"/>
+<text x="390.4" y="281.0" font-size="14" font-weight="400" fill="#191919">3.54–3.67</text>
+<line x1="230" y1="72" x2="230" y2="298" stroke="#666666" stroke-width="1"/>
+<text x="736" y="332" font-size="12" text-anchor="end" fill="#666666">tok/s</text>
+</svg>
