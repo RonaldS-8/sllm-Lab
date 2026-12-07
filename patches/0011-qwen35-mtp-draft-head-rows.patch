@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 2 Dec 2026 12:17:23 +0800
+Subject: [PATCH] qwen35: MTP draft head over the first LLAMA_MTP_HEAD_ROWS
+ token ids
+
+Each MTP draft read the whole 248k-row output head (521 MB, ~25 ms on the
+RK3588). LLAMA_MTP_HEAD_ROWS=<n> makes the draft head score only token
+ids [0, n), a view of the same weight (no copy); the other logits are
+-inf. Verification still uses the full head, so the generated text does
+not change; only the acceptance rate can. Unset means 131072, the
+measured best on Qwen3.5-4B; 0 keeps the full head.
+---
+ src/models/qwen35.cpp | 32 +++++++++++++++++++++++++++++++-
+ 1 file changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 7623b88..b9f390b 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -1,6 +1,10 @@
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <cmath>
++#include <cstdlib>
++#include <stdexcept>
++
+ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+@@ -676,7 +680,33 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+-    cur = build_lora_mm(head_w, cur, head_s);
++
++    // LLAMA_MTP_HEAD_ROWS=<n> (patch 0011; default 131072, 0 = all): the draft head
++    // scores only token ids [0, n) (BPE ids are roughly in frequency order),
++    // reading n rows of the head instead of all n_vocab; the other logits are
++    // -inf. Drafts are verified with the full head, so the output does not
++    // change, only how often a draft is accepted.
++    static const int64_t head_rows = [] {
++        const char * s = getenv("LLAMA_MTP_HEAD_ROWS");
++        const long long n = s ? atoll(s) : 131072;  // measured best on RK3588
++        if (n < 0) {
++            throw std::runtime_error("LLAMA_MTP_HEAD_ROWS must be >= 0");
++        }
++        return (int64_t) n;
++    }();
++    const int64_t n_vocab_head = head_w->ne[1];
++    if (head_rows > 0 && head_rows < n_vocab_head) {
++        GGML_ASSERT(head_s == nullptr && "LLAMA_MTP_HEAD_ROWS: scaled head not supported");
++        ggml_tensor * w_part = ggml_view_2d(ctx0, head_w, head_w->ne[0], head_rows, head_w->nb[1], 0);
++        ggml_tensor * part   = ggml_mul_mat(ctx0, w_part, cur);
++        ggml_tensor * padded = ggml_pad(ctx0, part, n_vocab_head - head_rows, 0, 0, 0);
++        ggml_tensor * rest   = ggml_view_2d(ctx0, padded, n_vocab_head - head_rows, part->ne[1],
++                                            padded->nb[1], head_rows * ggml_element_size(padded));
++        rest = ggml_fill(ctx0, ggml_cont(ctx0, rest), -INFINITY);
++        cur  = ggml_concat(ctx0, part, rest, 0);
++    } else {
++        cur = build_lora_mm(head_w, cur, head_s);
++    }
+     cb(cur, "result_output", -1);
+ 
+     res->t_logits = cur;

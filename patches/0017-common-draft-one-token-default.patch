@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Mon, 7 Dec 2026 12:00:00 +0800
+Subject: [PATCH] common: draft one token per speculative step by default
+
+On the RK3588 with Qwen3.5-4B's MTP head, one draft per step is the
+fastest setting (guess 1: 7.85-8.24 tok/s, guess 2: 6.96-8.01, guess 3
+slower still). The
+upstream default was 3. It stays a parameter: --spec-draft-n-max N or
+LLAMA_ARG_SPEC_DRAFT_N_MAX=N.
+---
+ common/common.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/common/common.h b/common/common.h
+--- a/common/common.h
++++ b/common/common.h
+@@ -328,3 +328,3 @@
+ struct common_params_speculative_draft {
+-    int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
++    int32_t n_max = 1; // maximum number of tokens to draft during speculative decoding (rk3588: 1 is fastest)
+     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding

@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Thu, 3 Dec 2026 13:00:00 +0800
+Subject: [PATCH] common: MTP catch-up in the same graph as the next draft
+
+Each speculative step ran the MTP layer twice: process() decoded the
+verified batch on the draft context (catch-up, no logits) and draft()
+then decoded the new token with the head. With LLAMA_MTP_FUSE_CATCHUP=1
+process() keeps the verified rows and draft() decodes them in front of
+the new token in one batch, so the MTP layer weights are read once per
+step and rejected drafts are never decoded. Rows at or past the position
+where the next input starts are dropped; rows still kept when process()
+is called again are decoded first. On by default where it applies (a
+single MTP head with its own KV cache, qwen35); =1 anywhere else aborts,
+0 keeps the upstream behaviour. Drafts are verified as before, so the output text does not
+change.
+
+The draft context keeps nextn embeddings of output rows only, copied as
+the first n_outputs rows of t_h_nextn; qwen35's MTP graph set t_h_nextn
+before selecting the output rows, which only worked while the output row
+was the first row of the batch. It now points at the selected rows when
+the embeddings are masked (unchanged for upstream batches).
+---
+ common/speculative.cpp | 128 ++++++++++++++++++++++++++++++++++++++++++++-
+ src/models/qwen35.cpp  |   6 +++
+ 2 files changed, 132 insertions(+), 2 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 7010933..90917c8 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -15,8 +15,10 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <iomanip>
++#include <limits>
+ #include <map>
+ #include <cinttypes>
+ 
+@@ -1466,6 +1468,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     std::vector<int>                i_last;
+     std::vector<std::vector<float>> chain_h;
+ 
++    // LLAMA_MTP_FUSE_CATCHUP (patch 0014; default 1 where supported, 0 off): process() does
++    // not decode the verified batch on ctx_dft right away. Its rows are kept
++    // here and decoded in the same graph as the next draft, so the MTP layer
++    // weights are read once per step instead of twice. Rows at or past the
++    // position where the next input starts (rejected drafts) are dropped.
++    struct deferred_row {
++        llama_token id;
++        llama_pos   pos;
++    };
++    bool fuse_catchup = false;
++    std::vector<std::vector<deferred_row>> dfr_rows; // [n_seq][n_rows]
++    std::vector<std::vector<float>>        dfr_h;    // [n_seq][n_rows * n_embd]
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -1522,6 +1537,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
+ 
++        {
++            const char * s = getenv("LLAMA_MTP_FUSE_CATCHUP");
++            if (s != nullptr && strcmp(s, "0") != 0 && strcmp(s, "1") != 0) {
++                GGML_ABORT("LLAMA_MTP_FUSE_CATCHUP must be 0 or 1, got '%s'", s);
++            }
++            fuse_catchup = s == nullptr ? !is_mem_shared && !chain_heads : strcmp(s, "1") == 0;
++            if (fuse_catchup && (is_mem_shared || chain_heads)) {
++                GGML_ABORT("LLAMA_MTP_FUSE_CATCHUP=1 needs a single MTP head with its own KV cache");
++            }
++            dfr_rows.assign(n_seq, {});
++            dfr_h.assign(n_seq, {});
++        }
++
+         if (chain_heads) {
+             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
+ 
+@@ -1556,6 +1584,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         backend_chains.clear();
+     }
+ 
++    // add the kept rows of seq_id below pos_limit to batch, without outputs;
++    // the batch points into dfr_h, so clear the rows only after decoding it
++    void append_deferred(llama_seq_id seq_id, llama_pos pos_limit) {
++        const auto & rows = dfr_rows[seq_id];
++        for (size_t i = 0; i < rows.size(); ++i) {
++            if (rows[i].pos >= pos_limit) {
++                continue;
++            }
++            const int32_t idx = batch.add(rows[i].id, rows[i].pos, seq_id, false);
++            batch.set_embd_state(idx, { dfr_h[seq_id].data() + i * n_embd, 1, (size_t) n_embd });
++        }
++    }
++
++    // decode the kept rows below pos_limit[seq_id] on ctx_dft, drop the rest
++    bool flush_deferred(const std::vector<llama_pos> & pos_limit) {
++        batch.clear();
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            append_deferred(seq_id, pos_limit[seq_id]);
++        }
++
++        bool ok = true;
++        if (batch.size() > 0) {
++            const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (rc != 0) {
++                SPC_ERR("llama_process(ctx_dft) of the kept rows failed rc=%d\n", (int) rc);
++                ok = false;
++            }
++        }
++
++        batch.clear();
++        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++            dfr_rows[seq_id].clear();
++            dfr_h[seq_id].clear();
++        }
++        return ok;
++    }
++
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+@@ -1608,8 +1673,53 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+ 
+-        // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+-        if (!is_mem_shared) {
++        bool defer = false;
++        if (fuse_catchup) {
++            // rows kept from the previous call: those at or past the position
++            // where this input starts were superseded, decode the rest now
++            std::vector<llama_pos> pos_beg(n_seq, std::numeric_limits<llama_pos>::max());
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0) {
++                    pos_beg[seq_id] = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
++                }
++            }
++            if (!flush_deferred(pos_beg)) {
++                return false;
++            }
++
++            // keep a verification batch (at most n_max + 1 tokens per sequence)
++            // for the next draft; prompts are decoded right away
++            defer = true;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] >= 0 && i_batch_end[seq_id] - i_batch_beg[seq_id] + 1 > n_max + 1) {
++                    defer = false;
++                }
++            }
++            for (int k = 0; k < n_tokens; ++k) {
++                if (batch_in.tokens[k].id == LLAMA_TOKEN_NULL) {
++                    defer = false;
++                }
++            }
++        }
++
++        if (defer) {
++            // same pairing as the catch-up decode below
++            const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
++
++            for (int k = 0; k < n_tokens; ++k) {
++                const auto & t = batch_in.tokens[k];
++
++                const llama_seq_id seq_id = t.seq_id;
++
++                const float * h_row = k == i_batch_beg[seq_id]
++                    ? pending_h[seq_id].data()
++                    : h_tgt + (size_t) (k - 1) * n_embd;
++
++                dfr_rows[seq_id].push_back({ t.id, t.pos[0] });
++                dfr_h[seq_id].insert(dfr_h[seq_id].end(), h_row, h_row + n_embd);
++            }
++        } else if (!is_mem_shared) {
++            // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+             batch.clear();
+ 
+             // pair each token with the tgt embedding shifted right by one position, and
+@@ -1723,6 +1833,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
++            if (fuse_catchup) {
++                // the verified tokens before pos0 go into the same graph
++                append_deferred(seq_id, dp.pos0);
++            }
++
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+ 
+@@ -1753,6 +1868,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+ 
+             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (fuse_catchup && i == 0) {
++                // the batch referenced the kept rows; they are in the KV cache now
++                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                    if (drafting[seq_id]) {
++                        dfr_rows[seq_id].clear();
++                        dfr_h[seq_id].clear();
++                    }
++                }
++            }
+             if (ret != 0) {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index b9f390b..5e3d561 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -677,6 +677,13 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
+     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+     cb(cur, "mtp_shared_head_norm", -1);
+ 
++    // masked nextn embeddings are copied as the first n_outputs rows of
++    // t_h_nextn, so give it the output rows only (sllm-Lab patch
++    // 0014: a fused catch-up batch has its output row last, not first)
++    if (cparams.embeddings_nextn_masked) {
++        res->t_h_nextn = cur;
++    }
++
+     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
+     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
