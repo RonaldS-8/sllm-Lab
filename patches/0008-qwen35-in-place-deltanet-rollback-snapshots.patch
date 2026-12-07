@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 2 Dec 2026 11:51:29 +0800
+Subject: [PATCH] qwen35: in-place delta-net update with rollback snapshots
+ (speculative verify)
+
+With n_rs_seq > 0 (speculative decoding) every target step gathered the
+2 MB state per layer, ran GATED_DELTA_NET into a temporary with K
+snapshot slots and copied the snapshots back. The in-place op of the
+decode path now also takes up to n_rs_seq + 1 tokens: each head's state
+is read once from the source row (possibly a rollback snapshot) into a
+per-thread buffer, and after token t its snapshot goes straight into slot
+T - 1 - t of the cache. Same per-token math and order as before.
+---
+ src/models/delta-net-base.cpp | 98 ++++++++++++++++++++++++-----------
+ src/models/qwen35.cpp         |  9 ++--
+ 2 files changed, 73 insertions(+), 34 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index f62b991..97a7730 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <cmath>
+ #include <cstring>
++#include <vector>
+ 
+ // utility to get one slice from the third dimension
+ // input dim:  [x, y, c, b]
+@@ -748,18 +749,24 @@ static inline void gdn_mad(float * y, const float * x, float v, int64_t n) {
+ }
+ #endif
+ 
+-// One decode token of GATED_DELTA_NET (scalar gate, one sequence) on the
+-// cached state, in place. Sources: q, k, v, g, beta, the source state row
+-// (whole cache, row picked by ids[0]), the destination state row (a view of
+-// the cache at kv_head), ids (s_copy_main) and the zeroing of rs_z (only an
+-// ordering dependency). Same math as the CPU GATED_DELTA_NET op: the state is
+-// stored transposed, M[j][i] = S[i][j]; per row j of each head
++// GATED_DELTA_NET (scalar gate, one sequence, T tokens) on the cached state,
++// in place. Sources: q, k, v, g, beta, the whole state cache (rows), the slot
++// 0 destination row (a view of the cache at kv_head), ids (s_copy_main: the
++// source row, possibly a rollback snapshot) and the zeroing of rs_z (only an
++// ordering dependency). userdata is the cache size per slot (mem_size); the
++// cache holds K = rows / mem_size snapshot slots, slot s at row
++// s * mem_size + kv_head, slot 0 the newest state. Same math as the CPU
++// GATED_DELTA_NET op: the state is stored transposed, M[j][i] = S[i][j];
++// per token and row j of each head
+ //   M[j] *= exp(g); delta = (v[j] - M[j].k) * beta; M[j] += delta * k;
+ //   out[j] = M[j].q / sqrt(S_v)
+-// Rows are independent, so each one is read and written once. Heads are
+-// split across threads.
++// K = 1 (one decode token): rows are independent, so the state is updated
++// directly in its row, each row read and written once. K > 1 (speculative
++// verification, T <= K tokens): each head's state is read once into a
++// per-thread buffer, and after token t its snapshot is written to slot
++// T - 1 - t, as the CPU op with K snapshot slots and the copy into the cache.
++// Heads are split across threads.
+ static void gdn_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+-    GGML_UNUSED(userdata);
+     const ggml_tensor * q    = dst->src[0];
+     const ggml_tensor * k    = dst->src[1];
+     const ggml_tensor * v    = dst->src[2];
+@@ -771,33 +778,57 @@ static void gdn_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata
+ 
+     const int64_t S_v = v->ne[0];
+     const int64_t H   = v->ne[1];
++    const int64_t T   = v->ne[2];
++    const int64_t mem_size = (int64_t) (intptr_t) userdata;
++    GGML_ASSERT(mem_size > 0 && all->ne[1] % mem_size == 0);
++    const int64_t K = all->ne[1] / mem_size;
++    GGML_ASSERT(T >= 1 && T <= K && (K > 1 || T == 1));
+     const int64_t src_row = *(const int32_t *) ids->data;
+     GGML_ASSERT(src_row >= 0 && src_row < all->ne[1]);
+     const float * s_src = (const float *) ((const char *) all->data + src_row * all->nb[1]);
+     float *       s_dst = (float *) row->data;
++    const size_t  slot_stride = mem_size * all->nb[1];
+     const float scale = 1.0f / sqrtf((float) S_v);
+ 
++    static thread_local std::vector<float> work;
++    if (K > 1) {
++        work.resize(S_v * S_v);
++    }
++
+     const int64_t h0 = H * ith / nth, h1 = H * (ith + 1) / nth;
+     for (int64_t h = h0; h < h1; h++) {
+-        const float * q_d = (const float *) ((const char *) q->data + (h % q->ne[1]) * q->nb[1]);
+-        const float * k_d = (const float *) ((const char *) k->data + (h % k->ne[1]) * k->nb[1]);
+-        const float * v_d = (const float *) ((const char *) v->data + h * v->nb[1]);
+-        const float   eg  = expf(*(const float *) ((const char *) g->data + h * g->nb[1]));
+-        const float   b_h = *(const float *) ((const char *) beta->data + h * beta->nb[1]);
+-        float * o = (float *) ((char *) dst->data + h * dst->nb[1]);
+-        float * s = s_dst + h * S_v * S_v;
+-        if (s_src != s_dst) {
+-            // a new or copied sequence: start from the source cell's state
++        float * s;
++        if (K == 1) {
++            s = s_dst + h * S_v * S_v;
++            if (s_src != s_dst) {
++                // a new or copied sequence: start from the source cell's state
++                memcpy(s, s_src + h * S_v * S_v, S_v * S_v * sizeof(float));
++            }
++        } else {
++            s = work.data();
+             memcpy(s, s_src + h * S_v * S_v, S_v * S_v * sizeof(float));
+         }
+-        for (int64_t j = 0; j < S_v; j++) {
+-            float * m = s + j * S_v;
+-            for (int64_t i = 0; i < S_v; i++) {
+-                m[i] *= eg;
++        for (int64_t t = 0; t < T; t++) {
++            const float * q_d = (const float *) ((const char *) q->data + (h % q->ne[1]) * q->nb[1] + t * q->nb[2]);
++            const float * k_d = (const float *) ((const char *) k->data + (h % k->ne[1]) * k->nb[1] + t * k->nb[2]);
++            const float * v_d = (const float *) ((const char *) v->data + h * v->nb[1] + t * v->nb[2]);
++            const float   eg  = expf(*(const float *) ((const char *) g->data + h * g->nb[1] + t * g->nb[2]));
++            const float   b_h = *(const float *) ((const char *) beta->data + h * beta->nb[1] + t * beta->nb[2]);
++            float * o = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
++            for (int64_t j = 0; j < S_v; j++) {
++                float * m = s + j * S_v;
++                for (int64_t i = 0; i < S_v; i++) {
++                    m[i] *= eg;
++                }
++                const float delta = (v_d[j] - gdn_dot(m, k_d, S_v)) * b_h;
++                gdn_mad(m, k_d, delta, S_v);
++                o[j] = gdn_dot(m, q_d, S_v) * scale;
++            }
++            if (K > 1) {
++                const int64_t slot = T - 1 - t;
++                float * snap = (float *) ((char *) s_dst + slot * slot_stride) + h * S_v * S_v;
++                memcpy(snap, s, S_v * S_v * sizeof(float));
+             }
+-            const float delta = (v_d[j] - gdn_dot(m, k_d, S_v)) * b_h;
+-            gdn_mad(m, k_d, delta, S_v);
+-            o[j] = gdn_dot(m, q_d, S_v) * scale;
+         }
+     }
+ }
+@@ -811,17 +842,22 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_in_place(
+         ggml_tensor *        g,
+         ggml_tensor *        b,
+         int                  il) {
+-    GGML_ASSERT(cparams.n_rs_seq == 0 && "build_recurrent_attn_in_place keeps one state slot");
++    // one sequence; one token without snapshots, or up to n_rs_seq + 1 tokens (speculative
++    // verification) with one snapshot per token
+     const auto * mctx_cur = inp->mctx;
+-    GGML_ASSERT(mctx_cur->get_n_rs() == 1 && ubatch.n_seqs == 1 && ubatch.n_seq_tokens == 1);
++    const int64_t T = ubatch.n_seq_tokens;
++    GGML_ASSERT(mctx_cur->get_n_rs() == 1 && ubatch.n_seqs == 1);
++    GGML_ASSERT(cparams.n_rs_seq == 0 ? T == 1 : T >= 1 && T <= (int64_t) cparams.n_rs_seq + 1);
++    const int64_t mem_size = mctx_cur->get_size();
++    GGML_ASSERT(ssm_states_all->ne[1] == mem_size * (int64_t) (cparams.n_rs_seq + 1));
+ 
+     const int64_t S_v = v->ne[0];
+     const int64_t H_v = v->ne[1];
+     const int64_t n_embd_s = hparams.n_embd_s();
+     GGML_ASSERT(n_embd_s == S_v * S_v * H_v);
+     GGML_ASSERT(q->ne[0] == S_v && k->ne[0] == S_v && q->ne[1] == k->ne[1] && H_v % q->ne[1] == 0);
+-    GGML_ASSERT(q->ne[2] == 1 && q->ne[3] == 1 && k->ne[2] == 1 && k->ne[3] == 1 && v->ne[2] == 1 && v->ne[3] == 1);
+-    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H_v && b->ne[0] == 1 && b->ne[1] == H_v);
++    GGML_ASSERT(q->ne[2] == T && q->ne[3] == 1 && k->ne[2] == T && k->ne[3] == 1 && v->ne[2] == T && v->ne[3] == 1);
++    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H_v && g->ne[2] == T && b->ne[0] == 1 && b->ne[1] == H_v && b->ne[2] == T);
+     for (const ggml_tensor * t : {q, k, v, g, b, ssm_states_all}) {
+         GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
+     }
+@@ -837,8 +873,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_in_place(
+     ggml_tensor * state_row = ggml_view_1d(ctx0, states, n_embd_s, mctx_cur->get_head() * states->nb[1]);
+ 
+     ggml_tensor * args[9] = {q, k, v, g, b, states, state_row, inp->s_copy_main, state_zero};
+-    ggml_tensor * output = ggml_custom_4d(ctx0, GGML_TYPE_F32, S_v, H_v, 1, 1, args, 9,
+-                                          gdn_in_place_op, GGML_N_TASKS_MAX, nullptr);
++    ggml_tensor * output = ggml_custom_4d(ctx0, GGML_TYPE_F32, S_v, H_v, T, 1, args, 9,
++                                          gdn_in_place_op, GGML_N_TASKS_MAX, (void *) (intptr_t) mem_size);
+     cb(output, "attn_output", il);
+     return output;
+ }
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index c9ccfe7..7623b88 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -405,9 +405,12 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     }
+ 
+     // one decode token of one sequence: the delta-net updates the cached state
+-    // in place, no gather and write-back copies (sllm-Lab patch 0005)
+-    const bool gdn_in_place = cparams.n_rs_seq == 0 && cparams.fused_gdn_ar && n_seq_tokens == 1 && n_seqs == 1 &&
+-                              mctx_cur->get_n_rs() == 1;
++    // in place, no gather and write-back copies (sllm-Lab patch 0005);
++    // with rollback snapshots also up to n_rs_seq + 1 tokens, each snapshot
++    // written straight into its slot (speculative verification, patch 0008)
++    const bool gdn_in_place = cparams.fused_gdn_ar && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
++                              (cparams.n_rs_seq == 0 ? n_seq_tokens == 1
++                                                     : n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1);
+     ggml_tensor * state = nullptr;
+     if (!gdn_in_place) {
+         state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);

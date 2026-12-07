@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Mon, 7 Dec 2026 14:00:00 +0800
+Subject: [PATCH] qwen35: fused DeltaNet conv also with rollback snapshots
+
+Patch 0003's fused conv was limited to one state slot (n_rs_seq == 0), so
+a speculative context (n_rs_seq > 0) went back to CONCAT + SSM_CONV, about
+0.6 s of a 406-token prompt on the RK3588. The conv itself does not depend
+on the snapshots; only the state update does: slot s gets the 3 rows of
+[state ; qkv^T] ending at token T-1-s, as build_conv_state writes them,
+now taken from a concat of the state and the last min(T, 3 + n_rs_seq)
+tokens.
+---
+ src/models/delta-net-base.cpp | 26 +++++++++++++++++---------
+ src/models/models.h           |  7 ++++---
+ src/models/qwen35.cpp         |  5 +++--
+ 3 files changed, 24 insertions(+), 14 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -579,7 +579,6 @@
+         ggml_tensor *        conv_kernel,
+         int64_t              conv_channels,
+         int                  il) {
+-    GGML_ASSERT(cparams.n_rs_seq == 0 && "build_conv_fused keeps one state slot");
+     GGML_ASSERT(conv_kernel->ne[0] == 4 && conv_kernel->ne[1] == conv_channels);
+     GGML_ASSERT(qkv_mixed->ne[0] == conv_channels && qkv_mixed->nb[0] == sizeof(float));
+     GGML_ASSERT(qkv_mixed->type == GGML_TYPE_F32 && conv_kernel->type == GGML_TYPE_F32);
+@@ -599,19 +598,28 @@
+     cb(out, "conv_output_raw", il);
+ 
+     // new state: the last K-1 rows of [state ; qkv^T], from a concat of only the
+-    // state and the last min(T, K-1) tokens
+-    const int64_t n_tail = std::min<int64_t>(n_seq_tokens, K - 1);
++    // state and the last few tokens. With rollback snapshots (n_rs_seq > 0,
++    // speculative decoding) slot s holds the K-1 rows ending at token T-1-s,
++    // s < n_rs_seq + 1, as build_conv_state writes them
++    // ([TAG_RECURRENT_ROLLBACK_SPLITS]: the last n_rs_seq + 1 tokens are in this ubatch).
++    const int64_t n_snap = (int64_t) cparams.n_rs_seq + 1;
++    const int64_t n_tail = std::min<int64_t>(n_seq_tokens, K - 1 + n_snap - 1);
+     ggml_tensor * tail = ggml_view_3d(ctx0, qkv_mixed, conv_channels, n_tail, n_seqs, qkv_mixed->nb[1],
+                                       qkv_mixed->nb[2], (n_seq_tokens - n_tail) * qkv_mixed->nb[1]);
+     ggml_tensor * small = ggml_concat(ctx0, conv_states, ggml_transpose(ctx0, tail), 0);
+-    ggml_tensor * conv_state_last = ggml_view_3d(ctx0, small, K - 1, conv_channels, n_seqs, small->nb[1],
+-                                                 small->nb[2], ggml_row_size(small->type, small->ne[0] - (K - 1)));
+-    cb(conv_state_last, "conv_state_last", il);
++    const auto mem_size = mctx_cur->get_size();
+     const int64_t row_count = (K - 1) * conv_channels;
+     const size_t row_size = ggml_row_size(conv_states_all->type, row_count);
+-    ggml_tensor * conv_state_update =
+-        ggml_view_2d(ctx0, conv_states_all, row_count, n_seqs, conv_states_all->nb[1], kv_head * row_size);
+-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_state_last, conv_state_update));
++    for (int64_t s = 0; s < n_snap; s++) {
++        // window start in [state ; qkv^T] is max(0, T - s); small starts at row T - n_tail of it
++        const int64_t idx = std::max<int64_t>(0, n_seq_tokens - s) - (n_seq_tokens - n_tail);
++        ggml_tensor * conv_state_last = ggml_view_3d(ctx0, small, K - 1, conv_channels, n_seqs, small->nb[1],
++                                                     small->nb[2], ggml_row_size(small->type, idx));
++        cb(conv_state_last, "conv_state_last", il);
++        ggml_tensor * conv_state_update = ggml_view_2d(ctx0, conv_states_all, row_count, n_seqs,
++                                                       conv_states_all->nb[1], (s * mem_size + kv_head) * row_size);
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_state_last, conv_state_update));
++    }
+     return out;
+ }
+ 
+diff --git a/src/models/models.h b/src/models/models.h
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -86,9 +86,10 @@
+             int64_t              conv_channels,
+             int                  il);
+ 
+-    // same result as ggml_ssm_conv(build_conv_state(...), conv_kernel) for a single
+-    // state slot (n_rs_seq == 0), without building the concatenated, transposed
+-    // conv input: one CPU pass reads the cached state and qkv_mixed directly.
++    // same result as ggml_ssm_conv(build_conv_state(...), conv_kernel), and the same
++    // state slots (one, or n_rs_seq + 1 rollback snapshots), without building the
++    // concatenated, transposed conv input: one CPU pass reads the cached state and
++    // qkv_mixed directly.
+     // qkv_mixed: (qkv_dim, n_seq_tokens, n_seqs); returns (channels, n_seq_tokens, n_seqs)
+     ggml_tensor * build_conv_fused(
+             llm_graph_input_rs * inp,
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -398,9 +398,10 @@
+     const int64_t conv_kernel_size = conv_kernel->ne[0];
+     const int64_t conv_channels    = d_inner + 2 * hparams.ssm_n_group * hparams.ssm_d_state;
+ 
+-    // one state slot: fused conv, no concatenated/transposed input (sllm-Lab patch 0003)
++    // fused conv, no concatenated/transposed input (sllm-Lab patch 0003), also
++    // with rollback snapshots (speculative decoding, patch 0018)
+     ggml_tensor * conv_output_proper = nullptr;
+-    if (cparams.n_rs_seq == 0 && conv_kernel_size == 4) {
++    if (conv_kernel_size == 4) {
+         conv_output_proper = build_conv_fused(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+     } else {
+         ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
