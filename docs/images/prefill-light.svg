@@ -15,14 +15,14 @@
 <line x1="595.4" y1="72" x2="595.4" y2="210" stroke="#e6e6e6" stroke-width="1"/>
 <text x="595.4" y="228" font-size="12" text-anchor="middle" fill="#666666">125</text>
 <text x="218" y="105.0" font-size="14" font-weight="600" text-anchor="end" fill="#191919">sllm 完整框架</text>
-<path d="M230,89.0 h332.2 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-332.2 z" fill="#257de0"/>
-<text x="574.2" y="105.0" font-size="14" font-weight="600" fill="#191919">约 115（6.7×）</text>
+<path d="M230,89.0 h335.1 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-335.1 z" fill="#257de0"/>
+<text x="577.1" y="105.0" font-size="14" font-weight="600" fill="#191919">115.6–116.4（6.4×）</text>
 <text x="218" y="149.0" font-size="14" font-weight="400" text-anchor="end" fill="#191919">原生 RKLLM，NPU</text>
 <path d="M230,133.0 h138.6 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-138.6 z" fill="#8c8c8c"/>
 <text x="380.6" y="149.0" font-size="14" font-weight="400" fill="#191919">47.2–50.4 ¹</text>
 <text x="218" y="193.0" font-size="14" font-weight="400" text-anchor="end" fill="#191919">原生 llama.cpp，CPU</text>
-<path d="M230,177.0 h46.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-46.4 z" fill="#8c8c8c"/>
-<text x="288.4" y="193.0" font-size="14" font-weight="400" fill="#191919">17.25</text>
+<path d="M230,177.0 h48.9 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-48.9 z" fill="#8c8c8c"/>
+<text x="290.9" y="193.0" font-size="14" font-weight="400" fill="#191919">18.1</text>
 <line x1="230" y1="72" x2="230" y2="210" stroke="#666666" stroke-width="1"/>
 <text x="736" y="244" font-size="12" text-anchor="end" fill="#666666">tok/s</text>
 </svg>
