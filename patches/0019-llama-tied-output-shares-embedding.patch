@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0800
+Subject: [PATCH] llama: tied output on the CPU shares the token embedding
+
+Models without output.weight reuse token_embd as the output projection;
+the loader loads it a second time for the output layer. When that copy
+lands on the CPU it goes to the first CPU buffer type that takes it, the
+repack buffer, or to an accelerator that works on host memory and keeps
+its own copy, so the same ~0.5 GB (Qwen3.5-4B, Q6_K) is held twice. Keep
+it in the plain CPU buffer type instead; the loader then returns the
+embedding tensor itself.
+
+On the RK3588 with Qwen3.5-4B Q4_K_M this saves 0.5 GB at the same
+speed.
+---
+ src/llama-model-loader.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1277,6 +1277,16 @@
+             buft = ggml_backend_dev_buffer_type(cpu_dev);
+         }
+ 
++        // a tied output projection (the token embedding loaded a second time)
++        // that ends up on the CPU or on an accelerator working on host memory
++        // shares the embedding's data: a repacked or accelerator copy would
++        // keep a second ~0.5 GB of the same weights in memory
++        if ((flags & TENSOR_DUPLICATED) && tn.tensor == LLM_TENSOR_TOKEN_EMBD && buft_dev &&
++                (ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
++                 (ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL && ggml_backend_buft_is_host(buft)))) {
++            buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
++        }
++
+         if (buft != buft_list->front().second) {
+             if (n_tensors_moved == 0) {
+                 first_tensor_moved_name = t_meta->name;
