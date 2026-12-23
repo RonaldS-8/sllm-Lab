@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0800
+Subject: [PATCH] common: MTP draft length by confidence
+
+A step may draft up to n_max tokens; how many pay off depends on how sure
+the drafter is. P is the product of the probabilities of the step's drafts:
+one that brings P below p_keep is dropped, and the next one is only tried
+while P >= p_next2 (the 2nd) or p_next3 (later ones). 0 (default): always.
+---
+--- a/common/common.h
++++ b/common/common.h
+@@ -332,6 +332,14 @@
+     float p_split = 0.1f; // speculative decoding split probability
+     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+ 
++    // MTP, draft length by confidence: P = the product of the probabilities of
++    // the step's drafted tokens so far. A token that brings P below p_keep is
++    // not drafted; another one is only tried while P >= p_next2 (the 2nd) or
++    // p_next3 (later ones). 0 = always.
++    float p_keep  = 0.0f;
++    float p_next2 = 0.0f;
++    float p_next3 = 0.0f;
++
+     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
+ 
+     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1827,6 +1827,7 @@
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        std::vector<float> p_chain(n_seq, 1.0f); // product of the drafted tokens' probabilities
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -1928,7 +1929,8 @@
+                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+ 
+                 // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                p_chain[seq_id] *= cur_p->data[0].p;
++                if (cur_p->data[0].p < params.p_min || p_chain[seq_id] < params.p_keep) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+@@ -1946,7 +1948,8 @@
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() ||
++                    p_chain[seq_id] < (result.size() == 1 ? params.p_next2 : params.p_next3)) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
