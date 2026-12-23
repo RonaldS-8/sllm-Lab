@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Fri, 18 Dec 2026 12:00:00 +0800
+Subject: [PATCH] common: save and restore the MTP drafter's state
+
+A prompt checkpoint (the recurrent state of the target and the draft
+context) lets a new request resume a sequence where an earlier one left
+it. The MTP drafter keeps two more things outside the draft context: the
+target row that pairs with the next input's first token, and the rows kept
+for the fused catch-up (patch 0014). get_state/set_state now carry them,
+as they do for eagle3, for the single-head drafter with its own KV cache.
+---
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2013,6 +2013,63 @@
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+         std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+     }
++
++    // What the next process() needs besides the draft context's KV cache: the
++    // target row that pairs with the next input's first token, and the rows
++    // kept for the fused catch-up. Saved with a prompt checkpoint, so that a
++    // new drafter resumes the sequence from there. Layout: n_embd, n_rows,
++    // pending_h, n_rows (id, pos) pairs, n_rows target rows.
++    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
++        if (is_mem_shared || chain_heads || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return false;
++        }
++        const auto &  rows   = dfr_rows[seq_id];
++        const int32_t n_rows = (int32_t) rows.size();
++        const size_t  row_b  = (size_t) n_embd * sizeof(float);
++        data.resize(2 * sizeof(int32_t) + row_b + (size_t) n_rows * (sizeof(int32_t) + sizeof(llama_pos) + row_b));
++        uint8_t * p = data.data();
++        std::memcpy(p, &n_embd, sizeof(int32_t)); p += sizeof(int32_t);
++        std::memcpy(p, &n_rows, sizeof(int32_t)); p += sizeof(int32_t);
++        std::memcpy(p, pending_h[seq_id].data(), row_b); p += row_b;
++        for (const auto & r : rows) {
++            const int32_t id = r.id;
++            std::memcpy(p, &id, sizeof(int32_t)); p += sizeof(int32_t);
++            std::memcpy(p, &r.pos, sizeof(llama_pos)); p += sizeof(llama_pos);
++        }
++        if (n_rows > 0) {
++            std::memcpy(p, dfr_h[seq_id].data(), (size_t) n_rows * row_b);
++        }
++        return true;
++    }
++
++    // data from get_state(); anything else leaves the state as it is (the
++    // caller can compare get_state() with what it set)
++    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
++        if (is_mem_shared || chain_heads || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        const size_t row_b = (size_t) n_embd * sizeof(float);
++        if (data.size() < 2 * sizeof(int32_t) + row_b) {
++            return;
++        }
++        int32_t ne = 0, n_rows = 0;
++        const uint8_t * p = data.data();
++        std::memcpy(&ne, p, sizeof(int32_t)); p += sizeof(int32_t);
++        std::memcpy(&n_rows, p, sizeof(int32_t)); p += sizeof(int32_t);
++        if (ne != n_embd || n_rows < 0 ||
++            data.size() != 2 * sizeof(int32_t) + row_b + (size_t) n_rows * (sizeof(int32_t) + sizeof(llama_pos) + row_b)) {
++            return;
++        }
++        std::memcpy(pending_h[seq_id].data(), p, row_b); p += row_b;
++        dfr_rows[seq_id].resize(n_rows);
++        for (auto & r : dfr_rows[seq_id]) {
++            int32_t id = 0;
++            std::memcpy(&id, p, sizeof(int32_t)); p += sizeof(int32_t);
++            std::memcpy(&r.pos, p, sizeof(llama_pos)); p += sizeof(llama_pos);
++            r.id = id;
++        }
++        dfr_h[seq_id].assign((const float *) p, (const float *) p + (size_t) n_rows * n_embd);
++    }
+ };
+ 
+ // state of self-speculation (simple implementation, not ngram-map)
