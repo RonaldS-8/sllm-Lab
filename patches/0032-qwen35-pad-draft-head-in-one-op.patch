@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0800
+Subject: [PATCH] qwen35: pad the draft head's logits in one op
+
+The draft head scores the first LLAMA_MTP_HEAD_ROWS ids (patch 0011); the
+other logits became -inf through pad, cont, fill and concat, 3 ms per draft
+on the RK3588. One op copies the scored ones and fills the rest.
+---
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -1,10 +1,29 @@
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ 
++// dst rows = src rows followed by -inf (the draft head's logits past the rows
++// it scores). One pass split over the threads: pad, cont, fill and concat took
++// 3 ms per draft on the RK3588.
++static void pad_neg_inf_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(userdata);
++    const ggml_tensor * src = dst->src[0];
++    const int64_t N = dst->ne[0], n = src->ne[0];
++    const int64_t i0 = N * ith / nth, i1 = N * (ith + 1) / nth;
++    for (int64_t m = 0; m < dst->ne[1]; m++) {
++        const float * x = (const float *) ((const char *) src->data + m * src->nb[1]);
++        float *       y = (float *) ((char *) dst->data + m * dst->nb[1]);
++        const int64_t c = std::clamp(n, i0, i1);
++        std::memcpy(y + i0, x + i0, (size_t) (c - i0) * sizeof(float));
++        std::fill(y + c, y + i1, -INFINITY);
++    }
++}
++
+ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+@@ -711,11 +730,8 @@
+         GGML_ASSERT(head_s == nullptr && "LLAMA_MTP_HEAD_ROWS: scaled head not supported");
+         ggml_tensor * w_part = ggml_view_2d(ctx0, head_w, head_w->ne[0], head_rows, head_w->nb[1], 0);
+         ggml_tensor * part   = ggml_mul_mat(ctx0, w_part, cur);
+-        ggml_tensor * padded = ggml_pad(ctx0, part, n_vocab_head - head_rows, 0, 0, 0);
+-        ggml_tensor * rest   = ggml_view_2d(ctx0, padded, n_vocab_head - head_rows, part->ne[1],
+-                                            padded->nb[1], head_rows * ggml_element_size(padded));
+-        rest = ggml_fill(ctx0, ggml_cont(ctx0, rest), -INFINITY);
+-        cur  = ggml_concat(ctx0, part, rest, 0);
++        cur  = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_vocab_head, part->ne[1], 1, 1, &part, 1, pad_neg_inf_op,
++                              GGML_N_TASKS_MAX, nullptr);
+     } else {
+         cur = build_lora_mm(head_w, cur, head_s);
+     }
