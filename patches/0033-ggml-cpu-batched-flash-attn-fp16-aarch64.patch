@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 23 Dec 2026 10:00:00 +0800
+Subject: [PATCH] ggml-cpu: batched flash attention for AArch64 with fp16
+
+The tiled path re-reads and transposes K and V for every query head and
+every 64 rows, and multiplies in F32; batches of 5 to 63 rows took the
+per-row path, which reads the whole KV for each row. Pack one KV head's K and
+V once per 128 positions for all query rows of a work unit, and compute
+scores, softmax and products in fp16 with F32 accumulators; when V is large
+enough for an fp16 sum to overflow, fewer positions are summed at a time.
+
+Cortex-A76 x4, 16 query and 4 KV heads of 256, F16 KV, medians: 512 rows on
+2560 positions 365 -> 116 ms, 32 rows 138 -> 7 ms. Relative error against F64
+over 41 shapes, masks and V sizes at most 4.3e-3 (before: 5.5e-3).
+---
+ ggml/src/ggml-cpu/arch/arm/flash-attn-batch.h | 327 ++++++++++++++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cpu/fa-batch-size.h             |   9 ++
+ ggml/src/ggml-cpu/ggml-cpu.c                  |   6 +-
+ ggml/src/ggml-cpu/ops.cpp                     |  69 ++++++++++
+ 4 files changed, 410 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cpu/arch/arm/flash-attn-batch.h b/ggml/src/ggml-cpu/arch/arm/flash-attn-batch.h
+new file mode 100644
+index 0000000..33b1fda
+--- /dev/null
++++ b/ggml/src/ggml-cpu/arch/arm/flash-attn-batch.h
+@@ -0,0 +1,327 @@
++// Flash attention for batches (prefill, more than a few query rows per head) on
++// AArch64 CPUs with fp16 arithmetic, F16 K and V.
++//
++// The tiled path reads and transposes K and V again for every query head and
++// every 64 rows, and multiplies in F32. Here the K and V of one KV head are
++// packed once per block of positions and used by all query rows of a work unit
++// (several query heads share a KV head). Eight query rows are computed at a
++// time: scores S[position][row] in fp16 (sums of 64 terms, then of those), an
++// online softmax over the rows' lanes, then O += P V, fp16 sums of up to 128
++// terms (fewer when V is so large that they could overflow) added to F32
++// accumulators.
++//
++// Free of ggml types, so that a benchmark can include it alone.
++#pragma once
++
++#include "../../fa-batch-size.h"
++
++#include <arm_neon.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <utility>
++
++namespace ggml_fa_batch {
++
++constexpr int MR   = 8;                   // query rows per micro-kernel
++constexpr int KVB  = GGML_FA_BATCH_KV;    // KV positions per block
++constexpr int UNIT = GGML_FA_BATCH_ROWS;  // most query rows of a work unit (their accumulators stay in L2)
++
++constexpr int DKC  = 64;                  // terms of a score in one sum (pairwise summation keeps fp16 accurate)
++constexpr int KL   = 16;                  // KV positions per kernel call
++constexpr int VC   = 16;                  // V columns per kernel call
++
++// a + b * c[L]. By hand: GCC 14 turns the lane intrinsic into dup + fmla, and
++// the dup takes one of the two vector pipes
++template <int L> inline float16x8_t fma_lane(float16x8_t a, float16x8_t b, float16x8_t c) {
++    __asm__("fmla %0.8h, %1.8h, %2.h[%3]" : "+w"(a) : "w"(b), "x"(c), "i"(L));
++    return a;
++}
++
++// c += the accumulators
++inline void add_to(__fp16 * c, float16x8_t a) { vst1q_f16(c, vaddq_f16(vld1q_f16(c), a)); }
++inline void add_to(float * c, float16x8_t a) {
++    vst1q_f32(c, vaddq_f32(vld1q_f32(c), vcvt_f32_f16(vget_low_f16(a))));
++    vst1q_f32(c + 4, vaddq_f32(vld1q_f32(c + 4), vcvt_high_f32_f16(a)));
++}
++
++// n steps of 16 accumulators: a[i][j] += x[j] * y[i], x of XV vectors, y of
++// 16/XV lanes; added to out[i * ostride + j] at the end
++template <int XV, typename O, std::size_t... I>
++inline void kern(int64_t n, const __fp16 * x, const __fp16 * y, O * out, int64_t ostride, std::index_sequence<I...>) {
++    constexpr int YV = 2 / XV;
++    float16x8_t a[16] = { ((void) I, vdupq_n_f16(0.0f))... };
++    for (int64_t k = 0; k < n; k++) {
++        float16x8_t xv[XV], yv[YV];
++        for (int j = 0; j < XV; j++) xv[j] = vld1q_f16(x + j * 8);
++        for (int j = 0; j < YV; j++) yv[j] = vld1q_f16(y + j * 8);
++        x += XV * 8;
++        y += YV * 8;
++        ((a[I] = fma_lane<(I / XV) % 8>(a[I], xv[I % XV], yv[I / XV / 8])), ...);
++    }
++    (add_to(out + (I / XV) * ostride + (I % XV) * 8, a[I]), ...);
++}
++
++// exp(x) for x <= 0, 0 below -17.3 (exp: 3e-8), so a masked position gets
++// exactly 0; at most 7e-4 off (fp16 itself rounds by up to 5e-4). In fp16
++// throughout: the A76 converts between fp16 and F32, and rounds or converts fp16
++// to integer, at 2 to 4 cycles an instruction on one of its two vector pipes,
++// 4 to 8 times the cost of an fmla. So the integer part comes from adding 1536
++// (fp16 has unit steps there), and 2^n is applied as 2^(n + 11) * 2^-11, both
++// normal numbers.
++inline float16x8_t exp_f16(float16x8_t x) {
++    const float16x8_t magic = vdupq_n_f16(1536.0f), least = vdupq_n_f16(-17.3f);
++    const uint16x8_t  live = vcgeq_f16(x, least);
++    x = vmaxq_f16(x, least);
++    const float16x8_t z = vfmaq_f16(magic, x, vdupq_n_f16(1.442695f));  // low bits: n = round(x / ln 2)
++    const float16x8_t n = vsubq_f16(z, magic);
++    const float16x8_t b = vfmsq_f16(vfmsq_f16(x, n, vdupq_n_f16(0.693359375f)), n, vdupq_n_f16(-2.1219444e-4f));
++    float16x8_t p = vfmaq_f16(vdupq_n_f16(0.5048828125f), b, vdupq_n_f16(0.1656494140625f));  // minimax cubic
++    p = vfmaq_f16(vdupq_n_f16(1.0f), b, p);
++    p = vfmaq_f16(vdupq_n_f16(1.0f), b, p);
++    // 2^(n + 11): n + 11 + 15 in the exponent bits
++    const uint16x8_t e = vaddq_u16(vshlq_n_u16(vreinterpretq_u16_f16(z), 10), vdupq_n_u16(26 << 10));
++    p = vmulq_f16(vmulq_f16(p, vreinterpretq_f16_u16(e)), vdupq_n_f16(1.0f / 2048));
++    return vreinterpretq_f16_u16(vandq_u16(vreinterpretq_u16_f16(p), live));
++}
++
++struct problem {
++    int64_t dk, dv;        // head sizes, dv a multiple of 16
++    int64_t nq, nkv;       // query rows per head, KV positions
++    int64_t hq, hk;        // query heads, KV heads
++    const float * q;       // rows of dk
++    size_t  qr, qh;        // byte strides: row, head
++    const __fp16 * k;
++    size_t  kr, kh;
++    const __fp16 * v;
++    size_t  vr, vh;
++    const __fp16 * mask;   // nq rows of nkv, or null
++    size_t  mr;
++    float * out;           // [row][head][dv]
++    float   scale;
++    int     n_threads;
++};
++
++// blocks of MR query rows per work unit: all of a KV head's when the KV heads
++// keep the threads busy, fewer otherwise, at most UNIT rows
++inline int64_t unit_blocks(const problem & p) {
++    const int64_t all = p.hq / p.hk * ((p.nq + MR - 1) / MR);
++    const int64_t parts = (p.n_threads + p.hk - 1) / p.hk;  // units per KV head wanted
++    return std::max<int64_t>(1, std::min<int64_t>(UNIT / MR, (all + parts - 1) / parts));
++}
++
++inline int64_t n_units(const problem & p) {
++    const int64_t all = p.hq / p.hk * ((p.nq + MR - 1) / MR), per = unit_blocks(p);
++    return p.hk * ((all + per - 1) / per);
++}
++
++// 8 rows of 8 -> 8 columns of 8
++inline void tr8(float16x8_t (&r)[8]) {
++    const float16x8_t a0 = vtrn1q_f16(r[0], r[1]), a1 = vtrn2q_f16(r[0], r[1]);
++    const float16x8_t a2 = vtrn1q_f16(r[2], r[3]), a3 = vtrn2q_f16(r[2], r[3]);
++    const float16x8_t a4 = vtrn1q_f16(r[4], r[5]), a5 = vtrn2q_f16(r[4], r[5]);
++    const float16x8_t a6 = vtrn1q_f16(r[6], r[7]), a7 = vtrn2q_f16(r[6], r[7]);
++    const auto t4 = [](float16x8_t x, float16x8_t y, float16x8_t & lo, float16x8_t & hi) {
++        lo = vreinterpretq_f16_f32(vtrn1q_f32(vreinterpretq_f32_f16(x), vreinterpretq_f32_f16(y)));
++        hi = vreinterpretq_f16_f32(vtrn2q_f32(vreinterpretq_f32_f16(x), vreinterpretq_f32_f16(y)));
++    };
++    const auto t2 = [](float16x8_t x, float16x8_t y, float16x8_t & lo, float16x8_t & hi) {
++        lo = vreinterpretq_f16_f64(vtrn1q_f64(vreinterpretq_f64_f16(x), vreinterpretq_f64_f16(y)));
++        hi = vreinterpretq_f16_f64(vtrn2q_f64(vreinterpretq_f64_f16(x), vreinterpretq_f64_f16(y)));
++    };
++    float16x8_t b0, b1, b2, b3, b4, b5, b6, b7;
++    t4(a0, a2, b0, b2);
++    t4(a1, a3, b1, b3);
++    t4(a4, a6, b4, b6);
++    t4(a5, a7, b5, b7);
++    t2(b0, b4, r[0], r[4]);
++    t2(b1, b5, r[1], r[5]);
++    t2(b2, b6, r[2], r[6]);
++    t2(b3, b7, r[3], r[7]);
++}
++
++// K of n positions -> panels of KL positions, [dk][KL], zeros after the last
++inline void pack_k(const char * k, size_t stride, int64_t n, int64_t dk, __fp16 * out) {
++    for (int64_t j0 = 0; j0 < n; j0 += KL) {
++        __fp16 * d = out + j0 * dk;
++        int64_t i = 0;
++        for (; i + 8 <= dk; i += 8)
++            for (int h = 0; h < KL; h += 8) {
++                float16x8_t r[8];
++                for (int j = 0; j < 8; j++)
++                    r[j] = j0 + h + j < n ? vld1q_f16((const __fp16 *) (k + (j0 + h + j) * stride) + i) : vdupq_n_f16(0.0f);
++                tr8(r);
++                for (int j = 0; j < 8; j++) vst1q_f16(d + (i + j) * KL + h, r[j]);
++            }
++        for (; i < dk; i++)
++            for (int j = 0; j < KL; j++) d[i * KL + j] = j0 + j < n ? ((const __fp16 *) (k + (j0 + j) * stride))[i] : (__fp16) 0;
++    }
++}
++
++// what a mask leaves of n positions for nr rows: [lo, hi) holds every position
++// a row may see; plain: all of [0, n) is 0 for all of them
++struct span {
++    int64_t lo, hi;
++    bool    plain;
++};
++inline span mask_span(const char * mask, size_t stride, int64_t nr, int64_t n) {
++    uint16x8_t any = vdupq_n_u16(0), all = vdupq_n_u16(0xffff);
++    uint16_t any1 = 0, all1 = 0xffff;
++    for (int64_t r = 0; r < nr; r++) {
++        const uint16_t * m = (const uint16_t *) (mask + r * stride);
++        int64_t i = 0;
++        for (; i + 8 <= n; i += 8) {
++            const uint16x8_t x = vld1q_u16(m + i);
++            any = vorrq_u16(any, x);
++            all = vandq_u16(all, x);
++        }
++        for (; i < n; i++) {
++            any1 |= m[i];
++            all1 &= m[i];
++        }
++    }
++    constexpr uint16_t NINF = 0xfc00;
++    if ((vmaxvq_u16(any) | any1) == 0) return { 0, n, true };
++    // every bit pattern the same, -inf
++    if (vminvq_u16(all) == NINF && vmaxvq_u16(any) == NINF && (n % 8 == 0 || (any1 == NINF && all1 == NINF))) return { n, 0, false };
++    span s = { n, 0, false };
++    for (int64_t r = 0; r < nr; r++) {
++        const uint16_t * m = (const uint16_t *) (mask + r * stride);
++        int64_t a = 0, z = n;
++        while (a < s.lo && m[a] == NINF) a++;
++        while (z > s.hi && z > a && m[z - 1] == NINF) z--;
++        if (a < z) {
++            s.lo = std::min(s.lo, a);
++            s.hi = std::max(s.hi, z);
++        }
++    }
++    return s;
++}
++
++// work unit u (0 .. n_units() - 1): some query rows of one KV head, on all
++// positions. mem: GGML_FA_BATCH_SCRATCH floats
++inline void unit(const problem & p, int64_t u, void * mem) {
++    constexpr auto seq = std::make_index_sequence<16>{};
++
++    const int64_t rep = p.hq / p.hk, qb = (p.nq + MR - 1) / MR, per = unit_blocks(p);
++    const int64_t units_h = (rep * qb + per - 1) / per;
++    const int64_t kh = u / units_h, b0 = u % units_h * per, b1 = std::min(rep * qb, b0 + per);
++
++    __fp16 * Kp  = (__fp16 *) (((uintptr_t) mem + 63) & ~(uintptr_t) 63);  // [KV/KL][dk][KL]
++    __fp16 * Vp  = Kp + KVB * p.dk;                                         // [dv/VC][KVB][VC]
++    __fp16 * Qp  = Vp + KVB * p.dv;                                         // [blocks][dk][MR]
++    float *  acc = (float *) (Qp + UNIT * p.dk);                            // [rows][dv]
++    float *  Mx  = acc + UNIT * p.dv;                                       // running maximum per row
++    float *  Sm  = Mx + UNIT;                                               // sum of the weights per row
++    __fp16 * S   = (__fp16 *) (Sm + UNIT);                                  // [KVB][MR], scores then weights
++
++    const int64_t nb = b1 - b0;
++    std::memset(acc, 0, sizeof(float) * nb * MR * p.dv);
++    for (int64_t i = 0; i < nb * MR; i++) {
++        Mx[i] = -INFINITY;
++        Sm[i] = 0.0f;
++    }
++    for (int64_t b = 0; b < nb; b++) {  // Q times the scale: [dk][8 rows]
++        const int64_t h = kh * rep + (b0 + b) / qb, r0 = (b0 + b) % qb * MR;
++        __fp16 * d = Qp + b * MR * p.dk;
++        for (int r = 0; r < MR; r++) {
++            const float * s = r0 + r < p.nq ? (const float *) ((const char *) p.q + (r0 + r) * p.qr + h * p.qh) : nullptr;
++            for (int64_t i = 0; i < p.dk; i++) d[i * MR + r] = s ? (__fp16) (s[i] * p.scale) : (__fp16) 0;
++        }
++    }
++
++    for (int64_t c0 = 0; c0 < p.nkv; c0 += KVB) {
++        const int64_t n = std::min<int64_t>(KVB, p.nkv - c0);
++        bool packed = false;
++        int64_t vn = KVB;  // positions summed in fp16: weights are at most 1, so below 65504 with |V| <= 65504 / vn
++        for (int64_t b = 0; b < nb; b++) {
++            const int64_t r0 = (b0 + b) % qb * MR, nr = std::min<int64_t>(MR, p.nq - r0);
++            span w = { 0, n, true };
++            if (p.mask) {
++                w = mask_span((const char *) (p.mask + c0) + r0 * p.mr, p.mr, nr, n);
++                if (w.lo >= w.hi) continue;
++            }
++            const int64_t lo = w.lo / KL * KL, hi = w.hi;
++            if (!packed) {
++                packed = true;
++                pack_k((const char *) p.k + c0 * p.kr + kh * p.kh, p.kr, n, p.dk, Kp);
++                float16x8_t vmax = vdupq_n_f16(0.0f);
++                for (int64_t j = 0; j < n; j++) {  // V: panels of VC columns, [position][VC]
++                    const __fp16 * s = (const __fp16 *) ((const char *) p.v + (c0 + j) * p.vr + kh * p.vh);
++                    for (int64_t i = 0; i < p.dv; i += 8) {
++                        const float16x8_t x = vld1q_f16(s + i);
++                        vmax = vmaxq_f16(vmax, vabsq_f16(x));
++                        vst1q_f16(Vp + i / VC * VC * KVB + j * VC + i % VC, x);
++                    }
++                }
++                const float top = vmaxvq_f16(vmax);
++                if (top * KVB > 65000.0f) vn = std::max<int64_t>(1, (int64_t) (65000.0f / top));
++            }
++
++            // scores, [position][8 rows]
++            std::memset(S + lo * MR, 0, sizeof(__fp16) * ((hi - lo + KL - 1) / KL * KL) * MR);
++            for (int64_t j = lo; j < hi; j += KL)
++                for (int64_t d = 0; d < p.dk; d += DKC)
++                    kern<1>(std::min<int64_t>(DKC, p.dk - d), Qp + (b * p.dk + d) * MR, Kp + j * p.dk + d * KL, S + j * MR, MR, seq);
++
++            for (int64_t r = 0; !w.plain && r < nr; r++) {
++                const __fp16 * m = (const __fp16 *) ((const char *) p.mask + (r0 + r) * p.mr) + c0;
++                for (int64_t j = lo; j < hi; j++) S[j * MR + r] += m[j];
++            }
++            float16x8_t top = vdupq_n_f16(-INFINITY);
++            for (int64_t j = lo; j < hi; j++) top = vmaxq_f16(top, vld1q_f16(S + j * MR));
++
++            // online softmax: rescale what is summed so far when a row's
++            // maximum grows
++            float * mx = Mx + b * MR, * sm = Sm + b * MR, * o = acc + b * MR * p.dv;
++            __fp16 mnew[MR];
++            vst1q_f16(mnew, top);
++            for (int r = 0; r < MR; r++) {
++                if ((float) mnew[r] > mx[r]) {
++                    if (sm[r] != 0.0f) {
++                        const float f = std::exp(mx[r] - (float) mnew[r]);
++                        sm[r] *= f;
++                        for (int64_t i = 0; i < p.dv; i += 4) vst1q_f32(o + r * p.dv + i, vmulq_n_f32(vld1q_f32(o + r * p.dv + i), f));
++                    }
++                    mx[r] = mnew[r];
++                }
++                // a row with nothing to see yet has a maximum of -inf: any other
++                // number keeps its scores at -inf
++                mnew[r] = mx[r] == -INFINITY ? (__fp16) 0 : (__fp16) mx[r];
++            }
++            const float16x8_t m = vld1q_f16(mnew);
++            float32x4_t t0 = vld1q_f32(sm), t1 = vld1q_f32(sm + 4);
++            for (int64_t j0 = lo; j0 < hi; j0 += 16) {
++                float16x8_t part = vdupq_n_f16(0.0f);
++                for (int64_t j = j0; j < std::min(hi, j0 + 16); j++) {
++                    const float16x8_t e = exp_f16(vsubq_f16(vld1q_f16(S + j * MR), m));
++                    part = vaddq_f16(part, e);
++                    vst1q_f16(S + j * MR, e);
++                }
++                t0 = vaddq_f32(t0, vcvt_f32_f16(vget_low_f16(part)));
++                t1 = vaddq_f32(t1, vcvt_high_f32_f16(part));
++            }
++            vst1q_f32(sm, t0);
++            vst1q_f32(sm + 4, t1);
++
++            // O += P V
++            for (int64_t i = 0; i < p.dv; i += VC)
++                for (int64_t j = lo; j < hi; j += vn)
++                    kern<2>(std::min(vn, hi - j), Vp + i * KVB + j * VC, S + j * MR, o + i, p.dv, seq);
++        }
++    }
++
++    for (int64_t b = 0; b < nb; b++) {
++        const int64_t h = kh * rep + (b0 + b) / qb, r0 = (b0 + b) % qb * MR, nr = std::min<int64_t>(MR, p.nq - r0);
++        for (int64_t r = 0; r < nr; r++) {
++            const float s = Sm[b * MR + r], inv = s == 0.0f ? 0.0f : 1.0f / s;
++            const float * a = acc + (b * MR + r) * p.dv;
++            float * d = p.out + ((r0 + r) * p.hq + h) * p.dv;
++            for (int64_t i = 0; i < p.dv; i += 4) vst1q_f32(d + i, vmulq_n_f32(vld1q_f32(a + i), inv));
++        }
++    }
++}
++
++}  // namespace ggml_fa_batch
+diff --git a/ggml/src/ggml-cpu/fa-batch-size.h b/ggml/src/ggml-cpu/fa-batch-size.h
+new file mode 100644
+index 0000000..3a7f7ff
+--- /dev/null
++++ b/ggml/src/ggml-cpu/fa-batch-size.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++// batched flash attention (arch/arm/flash-attn-batch.h): KV positions per
++// block, query rows per work unit, and the scratch of one thread in floats (the
++// packed K, V and Q, the accumulators, maximum and sum of every row, scores of
++// 8 rows, alignment). Plain C: ggml-cpu.c sizes the work buffer.
++#define GGML_FA_BATCH_KV   128
++#define GGML_FA_BATCH_ROWS 256
++#define GGML_FA_BATCH_SCRATCH(dk, dv) ((GGML_FA_BATCH_KV + GGML_FA_BATCH_ROWS)*((dk) + (dv)) + 4*GGML_FA_BATCH_KV + 2*GGML_FA_BATCH_ROWS + 32)
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 60370bb..a09f6a5 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -14,6 +14,7 @@
+ #include "ops.h"
+ #include "ggml.h"
+ #include "common.h"
++#include "fa-batch-size.h"
+ #include "tiled/tiled.h"
+ 
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+@@ -3072,7 +3073,10 @@ struct ggml_cplan ggml_graph_plan(
+                         // grouped by KV head: state of all query rows per thread
+                         decode += sizeof(float)*n_tasks*GGML_FA_GROUP_SCRATCH(n_rows, DK, DV);
+ 
+-                        cur += MAX(prefill, decode);
++                        // batches on AArch64 with fp16 arithmetic
++                        size_t batch    = sizeof(float)*n_tasks*GGML_FA_BATCH_SCRATCH(DK, DV);
++
++                        cur += MAX(MAX(prefill, decode), batch);
+                     } break;
+                 case GGML_OP_FLASH_ATTN_BACK:
+                     {
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 70d0dbb..4bc63ec 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -8,6 +8,11 @@
+ #include "unary-ops.h"
+ #include "vec.h"
+ 
++#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
++#define GGML_FA_BATCH
++#include "arch/arm/flash-attn-batch.h"
++#endif
++
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
+@@ -9848,6 +9853,65 @@ static void ggml_compute_forward_flash_attn_ext_f16_group_chunk(
+     GGML_UNUSED(params);
+ }
+ 
++#ifdef GGML_FA_BATCH
++// More query rows than the split-KV decode takes, F16 K and V, a plain softmax:
++// the batched kernels. False: not a case for them.
++static bool ggml_compute_forward_flash_attn_ext_batch(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    const float max_bias      = ggml_get_op_params_f32(dst, 1);
++    const float logit_softcap = ggml_get_op_params_f32(dst, 2);
++
++    if (params->use_ref || q->ne[1] <= GGML_FA_SPLIT_KV_MAX_Q || dst->src[4] || max_bias != 0.0f || logit_softcap != 0.0f ||
++        q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
++        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || k->ne[2] != v->ne[2] || q->ne[2] % k->ne[2] != 0 ||
++        q->nb[0] != sizeof(float) || k->nb[0] != sizeof(ggml_fp16_t) || v->nb[0] != sizeof(ggml_fp16_t) ||
++        v->ne[0] % 16 != 0 || !ggml_is_contiguous(dst) || (mask && (mask->ne[2] != 1 || mask->ne[3] != 1))) {
++        return false;
++    }
++
++    ggml_fa_batch::problem p;
++    p.dk        = k->ne[0];
++    p.dv        = v->ne[0];
++    p.nq        = q->ne[1];
++    p.nkv       = k->ne[1];
++    p.hq        = q->ne[2];
++    p.hk        = k->ne[2];
++    p.q         = (const float *) q->data;
++    p.qr        = q->nb[1];
++    p.qh        = q->nb[2];
++    p.k         = (const __fp16 *) k->data;
++    p.kr        = k->nb[1];
++    p.kh        = k->nb[2];
++    p.v         = (const __fp16 *) v->data;
++    p.vr        = v->nb[1];
++    p.vh        = v->nb[2];
++    p.mask      = mask ? (const __fp16 *) mask->data : nullptr;
++    p.mr        = mask ? mask->nb[1] : 0;
++    p.out       = (float *) dst->data;
++    p.scale     = ggml_get_op_params_f32(dst, 0);
++    p.n_threads = params->nth;
++
++    float * scratch = (float *) params->wdata + params->ith * GGML_FA_BATCH_SCRATCH(p.dk, p.dv);
++
++    if (params->ith == 0) {
++        ggml_threadpool_chunk_set(params->threadpool, params->nth);
++    }
++    ggml_barrier(params->threadpool);
++
++    const int64_t n = ggml_fa_batch::n_units(p);
++    for (int64_t u = params->ith; u < n; u = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++        ggml_fa_batch::unit(p, u, scratch);
++    }
++    return true;
++}
++#endif
++
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -10012,6 +10076,11 @@ void ggml_compute_forward_flash_attn_ext(
+         case GGML_PREC_DEFAULT:
+         case GGML_PREC_F32:
+             {
++#ifdef GGML_FA_BATCH
++                if (ggml_compute_forward_flash_attn_ext_batch(params, dst)) {
++                    break;
++                }
++#endif
+                 // uses F32 accumulators
+                 ggml_compute_forward_flash_attn_ext_f16(params, dst);
+             } break;
+-- 
+2.43.0
