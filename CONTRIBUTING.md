@@ -67,9 +67,9 @@
 - 基于 llama.cpp `47f5a64ae12833b9092c6c47b54aa9f310c4f6f1`（b11655），
   按编号顺序叠加在现有补丁之上；
 - 用 `git format-patch` 生成，一个提交一个补丁；
-- 文件名：`<四位编号>-<模块>-<简述>.patch`，编号从 0025 起（README 里
+- 文件名：`<四位编号>-<模块>-<简述>.patch`，编号从 0034 起（README 里
   列出的、不在本库的编号也已占用），例如
-  `0025-ggml-cpu-q5k-cols-aarch64.patch`；
+  `0034-ggml-cpu-q5k-cols-aarch64.patch`；
 - 提交说明用英文：
   - 标题 `<模块>: <做了什么>`，不超过 72 个字符，模块如 `ggml-cpu`、
     `qwen35`、`common`、`ggml-backend`；

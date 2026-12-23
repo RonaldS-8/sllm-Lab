@@ -15,8 +15,8 @@
 <line x1="595.4" y1="72" x2="595.4" y2="210" stroke="#2a2f36" stroke-width="1"/>
 <text x="595.4" y="228" font-size="12" text-anchor="middle" fill="#9c9c9c">125</text>
 <text x="218" y="105.0" font-size="14" font-weight="600" text-anchor="end" fill="#efefef">sllm 完整框架</text>
-<path d="M230,89.0 h335.1 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-335.1 z" fill="#338ced"/>
-<text x="577.1" y="105.0" font-size="14" font-weight="600" fill="#efefef">115.6–116.4（6.4×）</text>
+<path d="M230,89.0 h349.7 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-349.7 z" fill="#338ced"/>
+<text x="591.7" y="105.0" font-size="14" font-weight="600" fill="#efefef">约 121（6.7×）</text>
 <text x="218" y="149.0" font-size="14" font-weight="400" text-anchor="end" fill="#efefef">原生 RKLLM，NPU</text>
 <path d="M230,133.0 h138.6 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-138.6 z" fill="#6b6b6b"/>
 <text x="380.6" y="149.0" font-size="14" font-weight="400" fill="#efefef">47.2–50.4 ¹</text>

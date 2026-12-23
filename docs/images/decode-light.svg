@@ -15,11 +15,11 @@
 <line x1="575.5" y1="72" x2="575.5" y2="298" stroke="#e6e6e6" stroke-width="1"/>
 <text x="575.5" y="316" font-size="12" text-anchor="middle" fill="#666666">10</text>
 <text x="218" y="105.0" font-size="14" font-weight="600" text-anchor="end" fill="#191919">sllm，MTP 投机</text>
-<path d="M230,89.0 h331.8 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-331.8 z" fill="#257de0"/>
-<text x="573.8" y="105.0" font-size="14" font-weight="600" fill="#191919">9.27–9.72</text>
+<path d="M230,89.0 h349.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-349.4 z" fill="#257de0"/>
+<text x="591.4" y="105.0" font-size="14" font-weight="600" fill="#191919">9.81–10.23</text>
 <text x="218" y="149.0" font-size="14" font-weight="600" text-anchor="end" fill="#191919">sllm，逐 token</text>
-<path d="M230,133.0 h240.9 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-240.9 z" fill="#257de0"/>
-<text x="482.9" y="149.0" font-size="14" font-weight="600" fill="#191919">6.95–7.09</text>
+<path d="M230,133.0 h246.1 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-246.1 z" fill="#257de0"/>
+<text x="488.1" y="149.0" font-size="14" font-weight="600" fill="#191919">7.11–7.24</text>
 <text x="218" y="193.0" font-size="14" font-weight="400" text-anchor="end" fill="#191919">原生 llama.cpp，CPU</text>
 <path d="M230,177.0 h219.9 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-219.9 z" fill="#8c8c8c"/>
 <text x="461.9" y="193.0" font-size="14" font-weight="400" fill="#191919">6.48</text>
