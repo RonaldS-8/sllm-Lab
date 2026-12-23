@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0800
+Subject: [PATCH] qwen35: one op for the DeltaNet conv and its state in small batches
+
+Decode and speculative batches (one sequence, at most n_rs_seq + 1 tokens)
+built a (3 + T, 8192) concat per layer and copied the state out of it once
+per rollback slot, 4-10 ms per step on the RK3588. One op now reads the
+gathered state and the new rows, computes the conv and writes all slots.
+---
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -7,6 +7,12 @@
+ #include <cstring>
+ #include <vector>
+ 
++#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
++#include <arm_neon.h>
++#endif
++
++constexpr int64_t CONV_IN_PLACE_MAX_T = 16;
++
+ // utility to get one slice from the third dimension
+ // input dim:  [x, y, c, b]
+ // output dim: [x, y, 1, b]
+@@ -623,6 +629,97 @@
+     return out;
+ }
+ 
++// The fused conv for T tokens of one sequence, T <= n_rs_seq + 1 (a decode
++// token or a speculative batch), with the state slots written by the same op.
++// Sources: the gathered state (3, C), qkv (C, T), the kernel (4, C) and the
++// slot 0 row of the cache; userdata is the byte distance between slots.
++// Slot s gets the 3 inputs ending at token T-1-s (the old state when T <= s),
++// as build_conv_fused writes them; one window of 3 + T values per channel
++// serves both, four channels at a time.
++static void conv_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    const ggml_tensor * st  = dst->src[0];
++    const ggml_tensor * x   = dst->src[1];
++    const ggml_tensor * w   = dst->src[2];
++    const ggml_tensor * row = dst->src[3];
++    const int64_t C = x->ne[0], T = x->ne[1];
++    const size_t  slot = (size_t) (intptr_t) userdata;
++    const int64_t K = dst->src[4]->ne[1];  // slots
++    GGML_ASSERT(T >= 1 && T <= CONV_IN_PLACE_MAX_T && C % 4 == 0);
++    const int64_t c0 = C / 4 * ith / nth * 4, c1 = C / 4 * (ith + 1) / nth * 4;
++    const float * s0 = (const float *) st->data;
++    const float * w0 = (const float *) w->data;
++#if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
++    for (int64_t c = c0; c < c1; c += 4) {
++        float32x4_t v[3 + CONV_IN_PLACE_MAX_T];
++        const float32x4x3_t s3 = vld3q_f32(s0 + 3 * c);
++        v[0] = s3.val[0]; v[1] = s3.val[1]; v[2] = s3.val[2];
++        for (int64_t t = 0; t < T; t++) {
++            v[3 + t] = vld1q_f32((const float *) ((const char *) x->data + t * x->nb[1]) + c);
++        }
++        const float32x4x4_t k = vld4q_f32(w0 + 4 * c);
++        for (int64_t t = 0; t < T; t++) {
++            float32x4_t o = vmulq_f32(k.val[0], v[t]);
++            o = vfmaq_f32(o, k.val[1], v[t + 1]);
++            o = vfmaq_f32(o, k.val[2], v[t + 2]);
++            o = vfmaq_f32(o, k.val[3], v[t + 3]);
++            vst1q_f32((float *) ((char *) dst->data + t * dst->nb[1]) + c, o);
++        }
++        for (int64_t s = 0; s < K; s++) {
++            const int64_t i = std::max<int64_t>(0, T - s);
++            vst3q_f32((float *) ((char *) row->data + s * slot) + 3 * c, {{v[i], v[i + 1], v[i + 2]}});
++        }
++    }
++#else
++    for (int64_t c = c0; c < c1; c++) {
++        float v[3 + CONV_IN_PLACE_MAX_T];
++        for (int j = 0; j < 3; j++) v[j] = s0[3 * c + j];
++        for (int64_t t = 0; t < T; t++) v[3 + t] = ((const float *) ((const char *) x->data + t * x->nb[1]))[c];
++        const float * k = w0 + 4 * c;
++        for (int64_t t = 0; t < T; t++) {
++            ((float *) ((char *) dst->data + t * dst->nb[1]))[c] = k[0] * v[t] + k[1] * v[t + 1] + k[2] * v[t + 2] + k[3] * v[t + 3];
++        }
++        for (int64_t s = 0; s < K; s++) {
++            const int64_t i = std::max<int64_t>(0, T - s);
++            for (int j = 0; j < 3; j++) ((float *) ((char *) row->data + s * slot))[3 * c + j] = v[i + j];
++        }
++    }
++#endif
++}
++
++ggml_tensor * llm_build_delta_net_base::build_conv_in_place(
++        llm_graph_input_rs * inp,
++        ggml_tensor *        conv_states_all,
++        ggml_tensor *        qkv_mixed,
++        ggml_tensor *        conv_kernel,
++        int64_t              conv_channels,
++        int                  il) {
++    const auto * mctx_cur  = inp->mctx;
++    const int64_t mem_size = mctx_cur->get_size();
++    const int64_t n_snap   = (int64_t) cparams.n_rs_seq + 1;
++    const int64_t T        = qkv_mixed->ne[1];
++    GGML_ASSERT(ubatch.n_seqs == 1 && qkv_mixed->ne[2] == 1 && T <= n_snap);
++    GGML_ASSERT(conv_kernel->ne[0] == 4 && conv_kernel->ne[1] == conv_channels && ggml_is_contiguous(conv_kernel));
++    GGML_ASSERT(qkv_mixed->ne[0] == conv_channels && 3 * conv_channels == (int64_t) hparams.n_embd_r());
++    for (const ggml_tensor * t : {conv_states_all, qkv_mixed, conv_kernel}) {
++        GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
++    }
++
++    // a gathered copy of the source row (possibly a rollback slot): the op
++    // may write over the row itself
++    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), 1);
++    cb(conv_states, "conv_states", il);
++
++    ggml_tensor * states = ggml_reshape_2d(ctx0, conv_states_all, hparams.n_embd_r(), mem_size * n_snap);
++    ggml_tensor * row    = ggml_view_1d(ctx0, states, hparams.n_embd_r(), mctx_cur->get_head() * states->nb[1]);
++    ggml_tensor * slots  = ggml_view_2d(ctx0, states, 1, n_snap, mem_size * states->nb[1], 0);  // only its ne[1] is read
++
++    ggml_tensor * args[5] = {conv_states, qkv_mixed, conv_kernel, row, slots};
++    ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, T, 1, 1, args, 5, conv_in_place_op,
++                                       GGML_N_TASKS_MAX, (void *) (intptr_t) (mem_size * states->nb[1]));
++    cb(out, "conv_output_raw", il);
++    return out;
++}
++
+ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        ssm_states_all,
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -99,6 +99,16 @@
+             int64_t              conv_channels,
+             int                  il);
+ 
++    // the same for a few tokens of one sequence (decode, speculative
++    // verification): one op computes the output and writes the state slots
++    ggml_tensor * build_conv_in_place(
++            llm_graph_input_rs * inp,
++            ggml_tensor *        conv_states_all,
++            ggml_tensor *        qkv_mixed,
++            ggml_tensor *        conv_kernel,
++            int64_t              conv_channels,
++            int                  il);
++
+     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
+     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
+     ggml_tensor * build_recurrent_attn(
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -401,7 +401,11 @@
+     // fused conv, no concatenated/transposed input (sllm-Lab patch 0003), also
+     // with rollback snapshots (speculative decoding, patch 0018)
+     ggml_tensor * conv_output_proper = nullptr;
+-    if (conv_kernel_size == 4) {
++    if (conv_kernel_size == 4 && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
++        n_seq_tokens <= std::min<int64_t>(16, (int64_t) cparams.n_rs_seq + 1)) {
++        // decode and speculative batches: also writes the state slots (patch 0031)
++        conv_output_proper = build_conv_in_place(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
++    } else if (conv_kernel_size == 4) {
+         conv_output_proper = build_conv_fused(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+     } else {
+         ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
