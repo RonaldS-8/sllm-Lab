@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Thu, 17 Dec 2026 12:00:00 +0800
+Subject: [PATCH] common: MTP drafts after a prompt that mixes tokens and image embeddings
+
+A vision prompt (text, image embeddings, text) can be decoded by the
+target as one mixed batch instead of one batch per part. The MTP draft
+context takes no batch that mixes token and embedding entries, so its
+catch-up decode failed on such a prompt ("failed to initialize batch").
+It now decodes the runs of one kind one after another, each entry still
+paired with its own row of the target's output. Batches of one kind
+decode as before. With chained heads a mixed batch is refused with an
+error.
+---
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1730,45 +1730,64 @@
+             // TODO:this is generally true, but would be nice to assert it
+             const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
+ 
+-            for (int k = 0; k < n_tokens; ++k) {
+-                const auto & t = batch_in.tokens[k];
+-
+-                const llama_seq_id seq_id = t.seq_id;
+-
+-                // vision tokens carry an embedding instead of an id
+-                const int32_t idx = t.id != LLAMA_TOKEN_NULL
+-                    ? batch.add(t.id, t.pos[0], seq_id, false)
+-                    : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
++            auto * mem_dft = llama_get_memory(ctx_dft);
+ 
+-                const float * h_row = k == i_batch_beg[seq_id]
+-                    ? pending_h[seq_id].data()
+-                    : h_tgt + (size_t) (k - 1) * n_embd;
++            // the draft context takes no batch that mixes token and embedding
++            // entries, while the target can decode a whole vision prompt (text,
++            // image embeddings, text) as one mixed batch: decode the runs of one
++            // kind one after another, each entry still paired with its own row
++            // of the target's output
++            bool ok = true;
++            for (int k0 = 0; k0 < n_tokens && ok;) {
++                const bool emb = batch_in.tokens[k0].id == LLAMA_TOKEN_NULL;
++                int k1 = k0;
++                while (k1 < n_tokens && (batch_in.tokens[k1].id == LLAMA_TOKEN_NULL) == emb) {
++                    ++k1;
++                }
++                if (chain_heads && (k0 > 0 || k1 < n_tokens)) {
++                    SPC_ERR("%s", "a batch mixing token and embedding entries is not supported with chained heads\n");
++                    return false;
++                }
+ 
+-                batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+-            }
++                batch.clear();
++                for (int k = k0; k < k1; ++k) {
++                    const auto & t = batch_in.tokens[k];
++
++                    const llama_seq_id seq_id = t.seq_id;
++
++                    // vision tokens carry an embedding instead of an id
++                    const int32_t idx = t.id != LLAMA_TOKEN_NULL
++                        ? batch.add(t.id, t.pos[0], seq_id, false)
++                        : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
++
++                    const float * h_row = k == i_batch_beg[seq_id]
++                        ? pending_h[seq_id].data()
++                        : h_tgt + (size_t) (k - 1) * n_embd;
+ 
+-            auto * mem_dft = llama_get_memory(ctx_dft);
++                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
++                }
+ 
+-            bool ok = true;
+-            for (int head = 0; head < n_mtp_layers; ++head) {
+-                if (chain_heads) {
+-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-                        if (i_batch_beg[seq_id] < 0) {
+-                            continue;
++                for (int head = 0; head < n_mtp_layers; ++head) {
++                    if (chain_heads) {
++                        // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
++                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                            if (i_batch_beg[seq_id] < 0) {
++                                continue;
++                            }
++                            llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
+                         }
+-                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
++                        llama_set_nextn_layer_offset(ctx_dft, head);
+                     }
+-                    llama_set_nextn_layer_offset(ctx_dft, head);
+-                }
+ 
+-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+-                if (rc != 0) {
+-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+-                    ok = false;
+-                    break;
++                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++                    if (rc != 0) {
++                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
++                                head, (int) rc, (int) batch_in.tokens[k0].pos[0]);
++                        ok = false;
++                        break;
++                    }
+                 }
++                k0 = k1;
+             }
+ 
+             if (chain_heads) {
