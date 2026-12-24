@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 23 Dec 2026 21:40:00 +0800
+Subject: [PATCH] qwen35: the two fused convolutions round the same way
+
+A small piece of a prompt (the 4 tokens after the assistant header) goes
+through build_conv_in_place in a context with that many rollback slots and
+through build_conv_fused in one without. The first multiplied the first
+product and fused the second, the compiler did it the other way round for the
+second: with 3 drafts an answer could part from the plain one at its first
+token. Both now use the order the compiler had chosen, so that prefill keeps
+its bits.
+---
+ src/models/delta-net-base.cpp | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index 8213005..aee8d12 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -531,6 +531,17 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
+     return conv_input;
+ }
+ 
++// w0*a + w1*b + w2*c + w3*d with the products fused in a fixed order (the one
++// GCC chose for the plain sum), the same in both ops below: else a small piece
++// of a prompt gets other last bits in a context with rollback slots
++static inline float conv_taps(float w0, float a, float w1, float b, float w2, float c, float w3, float d) {
++#if defined(__ARM_FEATURE_FMA)
++    return fmaf(w3, d, fmaf(w2, c, fmaf(w0, a, w1 * b)));
++#else
++    return w0 * a + w1 * b + w2 * c + w3 * d;
++#endif
++}
++
+ // dst (C, T, S) = causal depthwise conv of [state (K-1, C, S) ; qkv (C, T, S)]
+ // with kernel (K, C), K = 4: dst[c, t] = sum_j w[c, j] * x(t + j - 3)[c], where
+ // x(i < 0) comes from the state. Channels are split across threads; each
+@@ -566,12 +577,12 @@ static void conv_fused_op(ggml_tensor * dst, int ith, int nth, void * userdata)
+                 const float * d = (const float *) (xs + t * x->nb[1]);
+                 for (int64_t k = c0; k < c1; k++) {
+                     const int64_t i = k - c0;
+-                    o[k] = w0[i] * a[k] + w1[i] * b[k] + w2[i] * c[k] + w3[i] * d[k];
++                    o[k] = conv_taps(w0[i], a[k], w1[i], b[k], w2[i], c[k], w3[i], d[k]);
+                 }
+             } else {
+                 for (int64_t k = c0; k < c1; k++) {
+                     const int64_t i = k - c0;
+-                    o[k] = w0[i] * in(t - 3, k) + w1[i] * in(t - 2, k) + w2[i] * in(t - 1, k) + w3[i] * in(t, k);
++                    o[k] = conv_taps(w0[i], in(t - 3, k), w1[i], in(t - 2, k), w2[i], in(t - 1, k), w3[i], in(t, k));
+                 }
+             }
+         }
+@@ -658,8 +669,8 @@ static void conv_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdat
+         }
+         const float32x4x4_t k = vld4q_f32(w0 + 4 * c);
+         for (int64_t t = 0; t < T; t++) {
+-            float32x4_t o = vmulq_f32(k.val[0], v[t]);
+-            o = vfmaq_f32(o, k.val[1], v[t + 1]);
++            float32x4_t o = vmulq_f32(k.val[1], v[t + 1]);  // the order of conv_taps
++            o = vfmaq_f32(o, k.val[0], v[t]);
+             o = vfmaq_f32(o, k.val[2], v[t + 2]);
+             o = vfmaq_f32(o, k.val[3], v[t + 3]);
+             vst1q_f32((float *) ((char *) dst->data + t * dst->nb[1]) + c, o);
