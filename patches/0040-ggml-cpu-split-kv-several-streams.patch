@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 23 Dec 2026 22:30:00 +0800
+Subject: [PATCH] ggml-cpu: split-KV attention for several KV streams
+
+The decode path (0009, 0022, 0037) took one stream. A batch with one token of
+each of several sequences, each with a KV stream of its own, now runs it once
+per stream, exactly as if that sequence were decoded alone.
+---
+ ggml/src/ggml-cpu/ops.cpp | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 61e9c4b..cc7d32c 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9912,6 +9912,30 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+ 
++    // decode of several sequences, each with a KV stream of its own (ne[3]):
++    // one after another, each exactly as if it were decoded alone
++    if (const int64_t n = dst->src[0]->ne[3];
++        n > 1 && !params->use_ref && dst->src[0]->ne[1] <= GGML_FA_SPLIT_KV_MAX_Q && dst->src[1]->ne[3] == n && dst->src[2]->ne[3] == n) {
++        for (int64_t i = 0; i < n; i++) {
++            ggml_tensor part[5];  // dst, q, k, v, mask
++            for (int j = 0; j < 5; j++) {
++                const ggml_tensor * t = j == 0 ? dst : dst->src[j - 1];
++                if (!t) {
++                    continue;
++                }
++                part[j]      = *t;
++                part[j].data = (char *) t->data + (t->ne[3] == n ? i * t->nb[3] : 0);
++                part[j].ne[3] = 1;
++                if (j > 0) {
++                    part[0].src[j - 1] = &part[j];
++                }
++            }
++            ggml_compute_forward_flash_attn_ext_f16(params, &part[0]);
++            ggml_barrier(params->threadpool);
++        }
++        return;
++    }
++
+     // GGML_CPU_FA_GROUP (0 or 1), read on the first call so that a bad value
+     // is refused even when no decode reaches the grouped path
+     static const bool group_env = [] {
