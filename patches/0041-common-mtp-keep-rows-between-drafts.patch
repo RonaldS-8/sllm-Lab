@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 23 Dec 2026 22:30:00 +0800
+Subject: [PATCH] common: the MTP drafter keeps rows over steps without drafts
+
+Patch 0014 keeps a verified batch's rows for the next draft and decoded them
+on their own when no draft came in between. When several sequences are decoded
+together there are no drafts for many steps, and each step paid for a pass of
+the drafter. The rows are now collected, up to 64, for the next draft; those
+of rejected drafts are dropped as before.
+---
+ common/speculative.cpp | 56 ++++++++++++++++++++++++++++++------------
+ 1 file changed, 40 insertions(+), 16 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index e9f57bc..c835ed8 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1477,6 +1477,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         llama_token id;
+         llama_pos   pos;
+     };
++    // Steps without a draft in between (several sequences decoded together) add
++    // to the kept rows; they are decoded on their own from this many on.
++    static constexpr size_t DEFERRED_MAX = 64;
+     bool fuse_catchup = false;
+     std::vector<std::vector<deferred_row>> dfr_rows; // [n_seq][n_rows]
+     std::vector<std::vector<float>>        dfr_h;    // [n_seq][n_rows * n_embd]
+@@ -1627,6 +1630,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         return ok;
+     }
+ 
++    // drop the kept rows of seq_id at or past pos (rejected drafts)
++    void drop_deferred(llama_seq_id seq_id, llama_pos pos) {
++        auto & rows = dfr_rows[seq_id];
++        auto & h    = dfr_h[seq_id];
++        size_t n    = 0;
++        for (size_t i = 0; i < rows.size(); ++i) {
++            if (rows[i].pos >= pos) {
++                continue;
++            }
++            if (n < i) {
++                rows[n] = rows[i];
++                std::copy_n(h.begin() + (std::ptrdiff_t) (i * n_embd), n_embd, h.begin() + (std::ptrdiff_t) (n * n_embd));
++            }
++            ++n;
++        }
++        rows.resize(n);
++        h.resize(n * n_embd);
++    }
++
+     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+@@ -1681,30 +1703,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         bool defer = false;
+         if (fuse_catchup) {
+-            // rows kept from the previous call: those at or past the position
+-            // where this input starts were superseded, decode the rest now
+-            std::vector<llama_pos> pos_beg(n_seq, -1); // sequences not in this batch
+-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-                if (i_batch_beg[seq_id] >= 0) {
+-                    pos_beg[seq_id] = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+-                }
+-            }
+-            if (!flush_deferred(pos_beg)) {
+-                return false;
+-            }
+-
+             // keep a verification batch (at most n_max + 1 tokens per sequence)
+             // for the next draft; prompts are decoded right away
+             defer = true;
+-            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+-                if (i_batch_beg[seq_id] >= 0 && i_batch_end[seq_id] - i_batch_beg[seq_id] + 1 > n_max + 1) {
++            for (int k = 0; k < n_tokens; ++k) {
++                if (batch_in.tokens[k].id == LLAMA_TOKEN_NULL) {
+                     defer = false;
+                 }
+             }
+-            for (int k = 0; k < n_tokens; ++k) {
+-                if (batch_in.tokens[k].id == LLAMA_TOKEN_NULL) {
++
++            // rows kept from earlier calls: those at or past the position where
++            // this input starts were superseded, the rest comes before it
++            std::vector<llama_pos> pos_beg(n_seq, -1); // sequences not in this batch
++            bool full = false;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                if (i_batch_beg[seq_id] < 0) {
++                    continue;
++                }
++                pos_beg[seq_id] = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
++                drop_deferred(seq_id, pos_beg[seq_id]);
++                if (i_batch_end[seq_id] - i_batch_beg[seq_id] + 1 > n_max + 1) {
+                     defer = false;
+                 }
++                full = full || dfr_rows[seq_id].size() >= DEFERRED_MAX;
++            }
++            if ((!defer || full) && !flush_deferred(pos_beg)) {
++                return false;
+             }
+         }
+ 
