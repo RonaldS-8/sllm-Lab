@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 23 Dec 2026 17:20:00 +0800
+Subject: [PATCH] qwen35: CPU-only state ops only when the state is on the CPU
+
+Patches 0003, 0005, 0008, 0018 and 0031 build the DeltaNet convolution and
+state updates as custom CPU ops that write the recurrent state in place. With
+the state on a GPU-type device (several accelerators, or any backend that
+takes whole layers) the scheduler hands them a copy, the update is lost and
+the text is wrong. There the graph is upstream's again. No change where the
+state is in host memory (the CPU, or an ACCEL device).
+---
+ src/models/qwen35.cpp | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index d2b503d..ebaf1a4 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -419,12 +419,17 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+ 
+     // fused conv, no concatenated/transposed input (sllm-Lab patch 0003), also
+     // with rollback snapshots (speculative decoding, patch 0018)
++    // these ops run on the CPU and write the state themselves: only when the state is on the
++    // CPU's side; on a GPU-type device the scheduler would give them a copy (patch 0034)
++    const ggml_backend_dev_t state_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(conv_states_all->buffer));
++    const bool state_on_cpu = !state_dev || (ggml_backend_dev_type(state_dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
++                                             ggml_backend_dev_type(state_dev) != GGML_BACKEND_DEVICE_TYPE_IGPU);
+     ggml_tensor * conv_output_proper = nullptr;
+-    if (conv_kernel_size == 4 && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
++    if (state_on_cpu && conv_kernel_size == 4 && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
+         n_seq_tokens <= std::min<int64_t>(16, (int64_t) cparams.n_rs_seq + 1)) {
+         // decode and speculative batches: also writes the state slots (patch 0031)
+         conv_output_proper = build_conv_in_place(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+-    } else if (conv_kernel_size == 4) {
++    } else if (state_on_cpu && conv_kernel_size == 4) {
+         conv_output_proper = build_conv_fused(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+     } else {
+         ggml_tensor * conv_input = build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
+@@ -436,7 +441,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     // in place, no gather and write-back copies (sllm-Lab patch 0005);
+     // with rollback snapshots also up to n_rs_seq + 1 tokens, each snapshot
+     // written straight into its slot (speculative verification, patch 0008)
+-    const bool gdn_in_place = cparams.fused_gdn_ar && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
++    const bool gdn_in_place = state_on_cpu && cparams.fused_gdn_ar && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
+                               (cparams.n_rs_seq == 0 ? n_seq_tokens == 1
+                                                      : n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1);
+     ggml_tensor * state = nullptr;
