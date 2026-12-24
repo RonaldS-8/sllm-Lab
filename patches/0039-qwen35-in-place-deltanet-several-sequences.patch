@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <song.s.z@outlook.com>
+Date: Wed, 23 Dec 2026 22:30:00 +0800
+Subject: [PATCH] qwen35: in-place DeltaNet decode for several sequences
+
+Patches 0005, 0008 and 0031 update the state in place for one sequence only;
+a batch of two users' tokens went through the gather, the op's output and the
+copy back. Both ops now take T tokens of each of N sequences. A head's states
+are read for all sequences before one is written, as after a reordering of the
+cells a source row can be another sequence's destination; the states of
+sequences outside the batch that move are gathered before and written after.
+---
+ src/models/delta-net-base.cpp | 192 +++++++++++++++++++---------------
+ src/models/qwen35.cpp         |   8 +-
+ 2 files changed, 114 insertions(+), 86 deletions(-)
+
+diff --git a/src/models/delta-net-base.cpp b/src/models/delta-net-base.cpp
+index aee8d12..fa14f02 100644
+--- a/src/models/delta-net-base.cpp
++++ b/src/models/delta-net-base.cpp
+@@ -640,32 +640,17 @@ ggml_tensor * llm_build_delta_net_base::build_conv_fused(
+     return out;
+ }
+ 
+-// The fused conv for T tokens of one sequence, T <= n_rs_seq + 1 (a decode
+-// token or a speculative batch), with the state slots written by the same op.
+-// Sources: the gathered state (3, C), qkv (C, T), the kernel (4, C) and the
+-// slot 0 row of the cache; userdata is the byte distance between slots.
+-// Slot s gets the 3 inputs ending at token T-1-s (the old state when T <= s),
+-// as build_conv_fused writes them; one window of 3 + T values per channel
+-// serves both, four channels at a time.
+-static void conv_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+-    const ggml_tensor * st  = dst->src[0];
+-    const ggml_tensor * x   = dst->src[1];
+-    const ggml_tensor * w   = dst->src[2];
+-    const ggml_tensor * row = dst->src[3];
+-    const int64_t C = x->ne[0], T = x->ne[1];
+-    const size_t  slot = (size_t) (intptr_t) userdata;
+-    const int64_t K = dst->src[4]->ne[1];  // slots
+-    GGML_ASSERT(T >= 1 && T <= CONV_IN_PLACE_MAX_T && C % 4 == 0);
+-    const int64_t c0 = C / 4 * ith / nth * 4, c1 = C / 4 * (ith + 1) / nth * 4;
+-    const float * s0 = (const float *) st->data;
+-    const float * w0 = (const float *) w->data;
++// one sequence, channels c0..c1: s0 its gathered state, xs its input rows (nbx
++// apart), ds its output rows (nbd apart), rs its slot 0 (the others `slot` apart)
++static void conv_in_place_seq(const float * s0, const char * xs, size_t nbx, const float * w0, char * ds, size_t nbd,
++                              char * rs, size_t slot, int64_t T, int64_t K, int64_t c0, int64_t c1) {
+ #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
+     for (int64_t c = c0; c < c1; c += 4) {
+         float32x4_t v[3 + CONV_IN_PLACE_MAX_T];
+         const float32x4x3_t s3 = vld3q_f32(s0 + 3 * c);
+         v[0] = s3.val[0]; v[1] = s3.val[1]; v[2] = s3.val[2];
+         for (int64_t t = 0; t < T; t++) {
+-            v[3 + t] = vld1q_f32((const float *) ((const char *) x->data + t * x->nb[1]) + c);
++            v[3 + t] = vld1q_f32((const float *) (xs + t * nbx) + c);
+         }
+         const float32x4x4_t k = vld4q_f32(w0 + 4 * c);
+         for (int64_t t = 0; t < T; t++) {
+@@ -673,30 +658,54 @@ static void conv_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdat
+             o = vfmaq_f32(o, k.val[0], v[t]);
+             o = vfmaq_f32(o, k.val[2], v[t + 2]);
+             o = vfmaq_f32(o, k.val[3], v[t + 3]);
+-            vst1q_f32((float *) ((char *) dst->data + t * dst->nb[1]) + c, o);
++            vst1q_f32((float *) (ds + t * nbd) + c, o);
+         }
+         for (int64_t s = 0; s < K; s++) {
+             const int64_t i = std::max<int64_t>(0, T - s);
+-            vst3q_f32((float *) ((char *) row->data + s * slot) + 3 * c, {{v[i], v[i + 1], v[i + 2]}});
++            vst3q_f32((float *) (rs + s * slot) + 3 * c, {{v[i], v[i + 1], v[i + 2]}});
+         }
+     }
+ #else
+     for (int64_t c = c0; c < c1; c++) {
+         float v[3 + CONV_IN_PLACE_MAX_T];
+         for (int j = 0; j < 3; j++) v[j] = s0[3 * c + j];
+-        for (int64_t t = 0; t < T; t++) v[3 + t] = ((const float *) ((const char *) x->data + t * x->nb[1]))[c];
++        for (int64_t t = 0; t < T; t++) v[3 + t] = ((const float *) (xs + t * nbx))[c];
+         const float * k = w0 + 4 * c;
+         for (int64_t t = 0; t < T; t++) {
+-            ((float *) ((char *) dst->data + t * dst->nb[1]))[c] = k[0] * v[t] + k[1] * v[t + 1] + k[2] * v[t + 2] + k[3] * v[t + 3];
++            ((float *) (ds + t * nbd))[c] = k[0] * v[t] + k[1] * v[t + 1] + k[2] * v[t + 2] + k[3] * v[t + 3];
+         }
+         for (int64_t s = 0; s < K; s++) {
+             const int64_t i = std::max<int64_t>(0, T - s);
+-            for (int j = 0; j < 3; j++) ((float *) ((char *) row->data + s * slot))[3 * c + j] = v[i + j];
++            for (int j = 0; j < 3; j++) ((float *) (rs + s * slot))[3 * c + j] = v[i + j];
+         }
+     }
+ #endif
+ }
+ 
++// The fused conv for T tokens of each sequence, T <= n_rs_seq + 1 (a decode
++// token or a speculative batch), with the state slots written by the same op.
++// Sources: the gathered states (3, C, S), qkv (C, T, S), the kernel (4, C) and
++// the slot 0 rows of the cache (.., S); userdata is the byte distance between slots.
++// Slot s gets the 3 inputs ending at token T-1-s (the old state when T <= s),
++// as build_conv_fused writes them; one window of 3 + T values per channel
++// serves both, four channels at a time.
++static void conv_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    const ggml_tensor * st  = dst->src[0];
++    const ggml_tensor * x   = dst->src[1];
++    const ggml_tensor * w   = dst->src[2];
++    const ggml_tensor * row = dst->src[3];
++    const int64_t C = x->ne[0], T = x->ne[1];
++    const size_t  slot = (size_t) (intptr_t) userdata;
++    const int64_t K = dst->src[4]->ne[1];  // slots
++    GGML_ASSERT(T >= 1 && T <= CONV_IN_PLACE_MAX_T && C % 4 == 0);
++    const int64_t c0 = C / 4 * ith / nth * 4, c1 = C / 4 * (ith + 1) / nth * 4;
++    for (int64_t n = 0; n < x->ne[2]; n++) {
++        conv_in_place_seq((const float *) st->data + n * 3 * C, (const char *) x->data + n * x->nb[2], x->nb[1],
++                          (const float *) w->data, (char *) dst->data + n * dst->nb[2], dst->nb[1],
++                          (char *) row->data + n * row->nb[1], slot, T, K, c0, c1);
++    }
++}
++
+ ggml_tensor * llm_build_delta_net_base::build_conv_in_place(
+         llm_graph_input_rs * inp,
+         ggml_tensor *        conv_states_all,
+@@ -708,24 +717,25 @@ ggml_tensor * llm_build_delta_net_base::build_conv_in_place(
+     const int64_t mem_size = mctx_cur->get_size();
+     const int64_t n_snap   = (int64_t) cparams.n_rs_seq + 1;
+     const int64_t T        = qkv_mixed->ne[1];
+-    GGML_ASSERT(ubatch.n_seqs == 1 && qkv_mixed->ne[2] == 1 && T <= n_snap);
++    const int64_t n_seqs   = ubatch.n_seqs;
++    GGML_ASSERT(qkv_mixed->ne[2] == n_seqs && T <= n_snap);
+     GGML_ASSERT(conv_kernel->ne[0] == 4 && conv_kernel->ne[1] == conv_channels && ggml_is_contiguous(conv_kernel));
+     GGML_ASSERT(qkv_mixed->ne[0] == conv_channels && 3 * conv_channels == (int64_t) hparams.n_embd_r());
+     for (const ggml_tensor * t : {conv_states_all, qkv_mixed, conv_kernel}) {
+         GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
+     }
+ 
+-    // a gathered copy of the source row (possibly a rollback slot): the op
+-    // may write over the row itself
+-    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), 1);
++    // a gathered copy of the source rows (possibly rollback slots): the op
++    // may write over the rows themselves
++    ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
+     cb(conv_states, "conv_states", il);
+ 
+     ggml_tensor * states = ggml_reshape_2d(ctx0, conv_states_all, hparams.n_embd_r(), mem_size * n_snap);
+-    ggml_tensor * row    = ggml_view_1d(ctx0, states, hparams.n_embd_r(), mctx_cur->get_head() * states->nb[1]);
++    ggml_tensor * row    = ggml_view_2d(ctx0, states, hparams.n_embd_r(), n_seqs, states->nb[1], mctx_cur->get_head() * states->nb[1]);
+     ggml_tensor * slots  = ggml_view_2d(ctx0, states, 1, n_snap, mem_size * states->nb[1], 0);  // only its ne[1] is read
+ 
+     ggml_tensor * args[5] = {conv_states, qkv_mixed, conv_kernel, row, slots};
+-    ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, T, 1, 1, args, 5, conv_in_place_op,
++    ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, T, n_seqs, 1, args, 5, conv_in_place_op,
+                                        GGML_N_TASKS_MAX, (void *) (intptr_t) (mem_size * states->nb[1]));
+     cb(out, "conv_output_raw", il);
+     return out;
+@@ -865,23 +875,24 @@ static inline void gdn_mad(float * y, const float * x, float v, int64_t n) {
+ }
+ #endif
+ 
+-// GATED_DELTA_NET (scalar gate, one sequence, T tokens) on the cached state,
++// GATED_DELTA_NET (scalar gate, T tokens of each sequence) on the cached states,
+ // in place. Sources: q, k, v, g, beta, the whole state cache (rows), the slot
+-// 0 destination row (a view of the cache at kv_head), ids (s_copy_main: the
+-// source row, possibly a rollback snapshot) and the zeroing of rs_z (only an
++// 0 destination rows (a view of the cache at kv_head), ids (s_copy_main: the
++// source rows, possibly rollback snapshots) and the zeroing of rs_z (only an
+ // ordering dependency). userdata is the cache size per slot (mem_size); the
+ // cache holds K = rows / mem_size snapshot slots, slot s at row
+-// s * mem_size + kv_head, slot 0 the newest state. Same math as the CPU
++// s * mem_size + kv_head + sequence, slot 0 the newest state. Same math as the CPU
+ // GATED_DELTA_NET op: the state is stored transposed, M[j][i] = S[i][j];
+ // per token and row j of each head
+ //   M[j] *= exp(g); delta = (v[j] - M[j].k) * beta; M[j] += delta * k;
+ //   out[j] = M[j].q / sqrt(S_v)
+-// K = 1 (one decode token): rows are independent, so the state is updated
+-// directly in its row, each row read and written once. K > 1 (speculative
+-// verification, T <= K tokens): each head's state is read once into a
+-// per-thread buffer, and after token t its snapshot is written to slot
+-// T - 1 - t, as the CPU op with K snapshot slots and the copy into the cache.
+-// Heads are split across threads.
++// K = 1 (one decode token), one sequence: rows are independent, so the state is
++// updated directly in its row, each row read and written once. Otherwise
++// (speculative verification, T <= K tokens; several sequences) each head's
++// states are read once into a per-thread buffer, of all sequences before one is
++// written, as a source row may be another's destination; after token t the
++// snapshot is written to slot T - 1 - t, as the CPU op with K snapshot slots
++// and the copy into the cache. Heads are split across threads.
+ static void gdn_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
+     const ggml_tensor * q    = dst->src[0];
+     const ggml_tensor * k    = dst->src[1];
+@@ -899,51 +910,52 @@ static void gdn_in_place_op(ggml_tensor * dst, int ith, int nth, void * userdata
+     GGML_ASSERT(mem_size > 0 && all->ne[1] % mem_size == 0);
+     const int64_t K = all->ne[1] / mem_size;
+     GGML_ASSERT(T >= 1 && T <= K && (K > 1 || T == 1));
+-    const int64_t src_row = *(const int32_t *) ids->data;
+-    GGML_ASSERT(src_row >= 0 && src_row < all->ne[1]);
+-    const float * s_src = (const float *) ((const char *) all->data + src_row * all->nb[1]);
+-    float *       s_dst = (float *) row->data;
++    const int64_t N = v->ne[3];  // sequences
++    const int32_t * src_row = (const int32_t *) ids->data;
++    for (int64_t n = 0; n < N; n++) {
++        GGML_ASSERT(src_row[n] >= 0 && src_row[n] < all->ne[1]);
++    }
+     const size_t  slot_stride = mem_size * all->nb[1];
+-    const float scale = 1.0f / sqrtf((float) S_v);
++    const float   scale = 1.0f / sqrtf((float) S_v);
++    const int64_t D = S_v * S_v;  // one head's state
++    const bool    direct = K == 1 && N == 1;
+ 
+     static thread_local std::vector<float> work;
+-    if (K > 1) {
+-        work.resize(S_v * S_v);
++    if (!direct) {
++        work.resize(D * N);
+     }
+ 
+     const int64_t h0 = H * ith / nth, h1 = H * (ith + 1) / nth;
+     for (int64_t h = h0; h < h1; h++) {
+-        float * s;
+-        if (K == 1) {
+-            s = s_dst + h * S_v * S_v;
+-            if (s_src != s_dst) {
+-                // a new or copied sequence: start from the source cell's state
+-                memcpy(s, s_src + h * S_v * S_v, S_v * S_v * sizeof(float));
++        for (int64_t n = 0; n < N; n++) {
++            const float * from = (const float *) ((const char *) all->data + src_row[n] * all->nb[1]) + h * D;
++            float *       to   = direct ? (float *) row->data + h * D : work.data() + n * D;
++            if (from != to) {
++                memcpy(to, from, D * sizeof(float));
+             }
+-        } else {
+-            s = work.data();
+-            memcpy(s, s_src + h * S_v * S_v, S_v * S_v * sizeof(float));
+         }
+-        for (int64_t t = 0; t < T; t++) {
+-            const float * q_d = (const float *) ((const char *) q->data + (h % q->ne[1]) * q->nb[1] + t * q->nb[2]);
+-            const float * k_d = (const float *) ((const char *) k->data + (h % k->ne[1]) * k->nb[1] + t * k->nb[2]);
+-            const float * v_d = (const float *) ((const char *) v->data + h * v->nb[1] + t * v->nb[2]);
+-            const float   eg  = expf(*(const float *) ((const char *) g->data + h * g->nb[1] + t * g->nb[2]));
+-            const float   b_h = *(const float *) ((const char *) beta->data + h * beta->nb[1] + t * beta->nb[2]);
+-            float * o = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+-            for (int64_t j = 0; j < S_v; j++) {
+-                float * m = s + j * S_v;
+-                for (int64_t i = 0; i < S_v; i++) {
+-                    m[i] *= eg;
++        for (int64_t n = 0; n < N; n++) {
++            float * s = direct ? (float *) row->data + h * D : work.data() + n * D;
++            for (int64_t t = 0; t < T; t++) {
++                const float * q_d = (const float *) ((const char *) q->data + (h % q->ne[1]) * q->nb[1] + t * q->nb[2] + n * q->nb[3]);
++                const float * k_d = (const float *) ((const char *) k->data + (h % k->ne[1]) * k->nb[1] + t * k->nb[2] + n * k->nb[3]);
++                const float * v_d = (const float *) ((const char *) v->data + h * v->nb[1] + t * v->nb[2] + n * v->nb[3]);
++                const float   eg  = expf(*(const float *) ((const char *) g->data + h * g->nb[1] + t * g->nb[2] + n * g->nb[3]));
++                const float   b_h = *(const float *) ((const char *) beta->data + h * beta->nb[1] + t * beta->nb[2] + n * beta->nb[3]);
++                float * o = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2] + n * dst->nb[3]);
++                for (int64_t j = 0; j < S_v; j++) {
++                    float * m = s + j * S_v;
++                    for (int64_t i = 0; i < S_v; i++) {
++                        m[i] *= eg;
++                    }
++                    const float delta = (v_d[j] - gdn_dot(m, k_d, S_v)) * b_h;
++                    gdn_mad(m, k_d, delta, S_v);
++                    o[j] = gdn_dot(m, q_d, S_v) * scale;
++                }
++                if (!direct) {
++                    float * snap = (float *) ((char *) row->data + (T - 1 - t) * slot_stride + n * all->nb[1]) + h * D;
++                    memcpy(snap, s, D * sizeof(float));
+                 }
+-                const float delta = (v_d[j] - gdn_dot(m, k_d, S_v)) * b_h;
+-                gdn_mad(m, k_d, delta, S_v);
+-                o[j] = gdn_dot(m, q_d, S_v) * scale;
+-            }
+-            if (K > 1) {
+-                const int64_t slot = T - 1 - t;
+-                float * snap = (float *) ((char *) s_dst + slot * slot_stride) + h * S_v * S_v;
+-                memcpy(snap, s, S_v * S_v * sizeof(float));
+             }
+         }
+     }
+@@ -958,11 +970,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_in_place(
+         ggml_tensor *        g,
+         ggml_tensor *        b,
+         int                  il) {
+-    // one sequence; one token without snapshots, or up to n_rs_seq + 1 tokens (speculative
+-    // verification) with one snapshot per token
++    // of each sequence one token without snapshots, or up to n_rs_seq + 1 tokens
++    // (speculative verification) with one snapshot per token
+     const auto * mctx_cur = inp->mctx;
+     const int64_t T = ubatch.n_seq_tokens;
+-    GGML_ASSERT(mctx_cur->get_n_rs() == 1 && ubatch.n_seqs == 1);
++    const int64_t N = ubatch.n_seqs;
++    const int64_t n_rs = mctx_cur->get_n_rs();
++    GGML_ASSERT(n_rs >= N);
+     GGML_ASSERT(cparams.n_rs_seq == 0 ? T == 1 : T >= 1 && T <= (int64_t) cparams.n_rs_seq + 1);
+     const int64_t mem_size = mctx_cur->get_size();
+     GGML_ASSERT(ssm_states_all->ne[1] == mem_size * (int64_t) (cparams.n_rs_seq + 1));
+@@ -972,8 +986,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_in_place(
+     const int64_t n_embd_s = hparams.n_embd_s();
+     GGML_ASSERT(n_embd_s == S_v * S_v * H_v);
+     GGML_ASSERT(q->ne[0] == S_v && k->ne[0] == S_v && q->ne[1] == k->ne[1] && H_v % q->ne[1] == 0);
+-    GGML_ASSERT(q->ne[2] == T && q->ne[3] == 1 && k->ne[2] == T && k->ne[3] == 1 && v->ne[2] == T && v->ne[3] == 1);
++    GGML_ASSERT(q->ne[2] == T && q->ne[3] == N && k->ne[2] == T && k->ne[3] == N && v->ne[2] == T && v->ne[3] == N);
+     GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == H_v && g->ne[2] == T && b->ne[0] == 1 && b->ne[1] == H_v && b->ne[2] == T);
++    GGML_ASSERT(g->ne[3] == N && b->ne[3] == N);
+     for (const ggml_tensor * t : {q, k, v, g, b, ssm_states_all}) {
+         GGML_ASSERT(t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float));
+     }
+@@ -986,11 +1001,24 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_in_place(
+     state_zero = ggml_scale_inplace(ctx0, state_zero, 0);
+     ggml_build_forward_expand(gf, state_zero);
+ 
+-    ggml_tensor * state_row = ggml_view_1d(ctx0, states, n_embd_s, mctx_cur->get_head() * states->nb[1]);
++    // states of sequences outside the batch that move to other cells (build_rs):
++    // read before the op writes, written after it has read
++    ggml_tensor * extra = nullptr;
++    if (n_rs > N) {
++        extra = ggml_get_rows(ctx0, states, ggml_view_1d(ctx0, inp->s_copy, n_rs - N, N * inp->s_copy->nb[0]));
++        ggml_build_forward_expand(gf, extra);
++    }
++
++    ggml_tensor * state_row = ggml_view_2d(ctx0, states, n_embd_s, N, states->nb[1], mctx_cur->get_head() * states->nb[1]);
+ 
+     ggml_tensor * args[9] = {q, k, v, g, b, states, state_row, inp->s_copy_main, state_zero};
+-    ggml_tensor * output = ggml_custom_4d(ctx0, GGML_TYPE_F32, S_v, H_v, T, 1, args, 9,
++    ggml_tensor * output = ggml_custom_4d(ctx0, GGML_TYPE_F32, S_v, H_v, T, N, args, 9,
+                                           gdn_in_place_op, GGML_N_TASKS_MAX, (void *) (intptr_t) mem_size);
+     cb(output, "attn_output", il);
++    if (extra) {
++        ggml_build_forward_expand(gf, output);
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, extra,
++            ggml_view_2d(ctx0, states, n_embd_s, n_rs - N, states->nb[1], (mctx_cur->get_head() + N) * states->nb[1])));
++    }
+     return output;
+ }
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index ebaf1a4..a3fc786 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -425,7 +425,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     const bool state_on_cpu = !state_dev || (ggml_backend_dev_type(state_dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                                              ggml_backend_dev_type(state_dev) != GGML_BACKEND_DEVICE_TYPE_IGPU);
+     ggml_tensor * conv_output_proper = nullptr;
+-    if (state_on_cpu && conv_kernel_size == 4 && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
++    if (state_on_cpu && conv_kernel_size == 4 &&
+         n_seq_tokens <= std::min<int64_t>(16, (int64_t) cparams.n_rs_seq + 1)) {
+         // decode and speculative batches: also writes the state slots (patch 0031)
+         conv_output_proper = build_conv_in_place(inp, conv_states_all, qkv_mixed, conv_kernel, conv_channels, il);
+@@ -437,11 +437,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+         cb(conv_output_proper, "conv_output_raw", il);
+     }
+ 
+-    // one decode token of one sequence: the delta-net updates the cached state
+-    // in place, no gather and write-back copies (sllm-Lab patch 0005);
++    // one decode token of each sequence: the delta-net updates the cached states
++    // in place, no gather and write-back copies (sllm-Lab patches 0005, 0039);
+     // with rollback snapshots also up to n_rs_seq + 1 tokens, each snapshot
+     // written straight into its slot (speculative verification, patch 0008)
+-    const bool gdn_in_place = state_on_cpu && cparams.fused_gdn_ar && n_seqs == 1 && mctx_cur->get_n_rs() == 1 &&
++    const bool gdn_in_place = state_on_cpu && cparams.fused_gdn_ar &&
+                               (cparams.n_rs_seq == 0 ? n_seq_tokens == 1
+                                                      : n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1);
+     ggml_tensor * state = nullptr;
