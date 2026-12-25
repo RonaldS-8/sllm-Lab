@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:35:00 +0800
+Subject: [PATCH] ggml-hexagon: a limit for the buffers of a device, and an
+ error instead of an abort beyond it
+
+A session on an NPU can address about 3 GB. Buffers are mapped when they are
+first used, so a model with too long a context loaded, and then failed or not,
+depending on what was mapped where. And the failure ended the process with a
+stack trace: the caller frees the context, which synchronizes first, which
+submitted the same batch of ops again and threw a second time, out of a
+destructor.
+
+GGML_HEXAGON_MBUF had a third value for the total, only reported as the
+device's memory. Now a buffer that would exceed it is not allocated, and the
+log says what is in use; llama.cpp then retries a context without pipeline
+parallelism, or reports the error. A buffer of another device that an op reads
+takes address space as well: it is counted when it is first used, which the
+warm-up run does. 0 (default): no limit, as before. A batch of ops whose
+buffers cannot be mapped is dropped, so that the error of the first attempt
+reaches the caller.
+---
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -234,7 +234,7 @@ static const char * htp_power_mode_to_str(int mode) {
+ 
+ size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
+ size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
+-size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
++size_t opt_mbuf_total  = 0;                        // total buffer space limit of a device (0 = unconstrained)
+ 
+ int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+ int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
+@@ -434,6 +434,7 @@ struct ggml_hexagon_session {
+     uint32_t n_hmx       = 0;
+     uint64_t vtcm_size   = 0;
+     size_t   max_vmem    = 0;
++    size_t   allocated   = 0;  // buffers of the model and its contexts, and those of other devices it reads
+     uint32_t fence_seq   = 0;
+ 
+     std::atomic<uint64_t> batch_req_seq{0};
+@@ -572,6 +573,7 @@ struct ggml_hexagon_shared_buffer {
+     bool     mapped;
+     bool     pinned;
+     bool     extended;
++    size_t   counted = 0;  // its part of sess->allocated
+ 
+     const char * c_name() const { return sess->c_name(); }
+     uint8_t *    base()   const { return mem ? mem->base : nullptr; }
+@@ -602,7 +604,9 @@ struct ggml_hexagon_shared_buffer {
+             if (!this->pinned) {
+                 GGML_LOG_ERROR("ggml-hex: %s possibly out of IOVA space, try --no-host\n", sess->c_name());
+             }
+-            throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
++            throw std::runtime_error("ggml-hex: " + std::string(sess->c_name()) + " cannot map a buffer of " +
++                                     std::to_string(size() >> 20) + " MiB: the NPU has no address space left for it " +
++                                     "(a smaller context or fewer sequences take less)");
+         }
+ 
+         HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u extended %u\n",
+@@ -676,6 +680,7 @@ struct ggml_hexagon_shared_buffer {
+     }
+ 
+     ~ggml_hexagon_shared_buffer() {
++        sess->allocated -= counted;
+         free();
+     }
+ };
+@@ -1054,6 +1059,21 @@ static const char * ggml_backend_hexagon_buffer_type_name(ggml_backend_buffer_ty
+     return static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type->context)->name.c_str();
+ }
+ 
++// The third value of MBUF is what a device may take in all. More is refused here, before the driver is asked to map
++// what the NPU cannot address: that failed only when the buffer was first used, and not every time.
++static ggml_hexagon_shared_buffer * ggml_hexagon_new_buffer(ggml_hexagon_session * sess, size_t size) {
++    if (opt_mbuf_total && sess->allocated + size > opt_mbuf_total) {
++        throw std::runtime_error(std::to_string(sess->allocated >> 20) + " MiB are in use, " + std::to_string(size >> 20) +
++                                 " MiB more would exceed the limit of " + std::to_string(opt_mbuf_total >> 20) +
++                                 " MiB (a smaller context or fewer sequences take less)");
++    }
++    auto * sbuf = new ggml_hexagon_shared_buffer(sess, size, false);
++    sbuf->counted = sbuf->size();
++    sess->allocated += sbuf->counted;
++    HEX_VERBOSE("ggml-hex: %s has %zu MiB of buffers\n", sess->c_name(), sess->allocated >> 20);
++    return sbuf;
++}
++
+ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
+             ggml_backend_buffer_type_t buffer_type, size_t size) {
+     auto dev_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type->context)->dev_ctx;
+@@ -1064,7 +1084,7 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
+         return nullptr;
+     }
+     try {
+-        ggml_hexagon_shared_buffer * sbuf = new ggml_hexagon_shared_buffer(sess, size, false);
++        ggml_hexagon_shared_buffer * sbuf = ggml_hexagon_new_buffer(sess, size);
+         return ggml_backend_buffer_init(buffer_type, ggml_backend_hexagon_buffer_interface, sbuf, size);
+     } catch (const std::exception & exc) {
+         GGML_LOG_ERROR("ggml-hex: %s failed to allocate device buffer context: %s\n", dev_ctx->c_name(), exc.what());
+@@ -1082,7 +1102,7 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
+         return nullptr;
+     }
+     try {
+-        ggml_hexagon_shared_buffer * sbuf = new ggml_hexagon_shared_buffer(sess, size, false);
++        ggml_hexagon_shared_buffer * sbuf = ggml_hexagon_new_buffer(sess, size);
+         return ggml_backend_buffer_init(buffer_type, ggml_backend_hexagon_host_buffer_interface, sbuf, size);
+     } catch (const std::exception & exc) {
+         GGML_LOG_ERROR("ggml-hex: %s failed to allocate host buffer context: %s\n", dev_ctx->c_name(), exc.what());
+@@ -2085,7 +2105,12 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
+     if (op_batch->n_ops < min_ops) { return; }
+ 
+     op_batch->sort_buffers();
+-    this->mmap_buffers();
++    try {
++        this->mmap_buffers();
++    } catch (...) {
++        op_batch->reset();  // else freeing the context tries again, and throws in a destructor
++        throw;
++    }
+ 
+     htp_opbatch_req req {};
+     dspqueue_buffer dbuf{};
+@@ -2319,7 +2344,20 @@ void ggml_hexagon_session::clone_buffer(const ggml_hexagon_shared_buffer * sbuf)
+     HEX_VERBOSE("ggml-hex: %s clone-buffer: %s base %p size %zu fd %d\n", this->name.c_str(),
+                 sbuf->c_name(), sbuf->base(), sbuf->size(), fd);
+ 
++    // A buffer of another device takes this one's address space as well. A peer on the other NPU holds what its device
++    // holds: that one is counted.
++    const size_t size = this->mdev.idx == 0 ? sbuf->size() : 0;
++    if (opt_mbuf_total && size && this->allocated + size > opt_mbuf_total) {
++        throw std::runtime_error("ggml-hex: " + this->name + ": " + std::to_string(this->allocated >> 20) + " MiB are in use, " +
++                                 std::to_string(size >> 20) + " MiB of " + sbuf->c_name() + " more would exceed the limit of " +
++                                 std::to_string(opt_mbuf_total >> 20) + " MiB (a smaller context or fewer sequences take less)");
++    }
+     auto clone = std::make_unique<ggml_hexagon_shared_buffer>(this, *sbuf);
++    clone->counted = size;
++    this->allocated += size;
++    if (size) {
++        HEX_VERBOSE("ggml-hex: %s has %zu MiB of buffers\n", this->name.c_str(), this->allocated >> 20);
++    }
+     this->cloned_buffers[fd] = std::move(clone);
+     mem->clones.insert(this);
+ }
