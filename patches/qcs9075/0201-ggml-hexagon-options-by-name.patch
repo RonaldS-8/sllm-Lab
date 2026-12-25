@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:00:00 +0800
+Subject: [PATCH] ggml-hexagon: set options by name before registration
+
+The backend takes its settings from GGML_HEXAGON_* environment variables
+only. ggml_backend_hexagon_set_option sets the same ones from a program,
+checks the value, and refuses a change that would come too late: they are
+read once, when the backend is registered. The environment variable stays
+the debug override. Diagnosis-only variables are left as they were.
+---
+--- a/ggml/include/ggml-hexagon.h
++++ b/ggml/include/ggml-hexagon.h
+@@ -14,6 +14,12 @@ GGML_BACKEND_API bool ggml_backend_is_hexagon(ggml_backend_t backend);
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_hexagon_reg(void);
+ 
++// Sets an option of the backend: name without the prefix GGML_HEXAGON_, value
++// NULL for the default. Only before the backend is registered, which the first
++// use of ggml's devices does; later only the value in force is accepted.
++// Returns 0, or 1 with the reason in err.
++GGML_BACKEND_API int ggml_backend_hexagon_set_option(const char * name, const char * value, char * err, size_t err_size);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -81,6 +81,107 @@ struct ggml_hexagon_device_config {
+     std::vector<ggml_hexagon_device_config> mdev_group;
+ };
+ 
++// Settings for programs that embed this backend, by name without the prefix
++// GGML_HEXAGON_ (ggml_backend_hexagon_set_option). The backend reads all of
++// them once, when it is registered, so they are set before anything asks ggml
++// for its devices. An environment variable of that name is the debug override:
++// it wins, and setting the option as well is an error.
++struct ggml_hexagon_option_rule {
++    const char * name;
++    const char * pattern;  // what a value has to look like
++};
++
++static const ggml_hexagon_option_rule hexagon_option_rules[] = {
++    { "DEVICES",    "HTP[0-9]+(:[0-9]+|\\[[0-9,-]+(:[0-9]+)?\\])?(,HTP[0-9]+(:[0-9]+|\\[[0-9,-]+(:[0-9]+)?\\])?)*" },
++    { "MBUF",       "[0-9]+[KMG]?(,[0-9]+[KMG]?){0,2}" },
++    { "VMEM",       "[0-9]+[KMG]?" },
++    { "VTCM_SIZE",  "[0-9]+[KMG]?" },
++    { "POWER_MODE", "[a-z_]+" },
++    { "OPPOLL",     "[0-9]+" },
++    { "OPBATCH",    "[1-9][0-9]*" },
++    { "OPQUEUE",    "[1-9][0-9]*" },
++    { "OPFUSION",   "[01]" },
++    { "OPLOWER",    "[01]" },
++    { "RT_REPACK",  "[01]" },
++    { "HOSTBUF",    "[01]" },
++    { "NHVX",       "[0-9]+" },
++    { "NHMX",       "[01]" },
++    { "MM_SELECT",  "[0-3]" },
++    { "MM_FWHT",    "[0-2]" },
++    { "FA_SELECT",  "[0-3]" },
++    { "FA_SPLIT",   "[01]" },
++    { "LI_SELECT",  "[0-2]" },
++    { "GDN_SELECT", "[0-2]" },
++    { "SSM_SELECT", "[0-2]" },
++    { "PROFILE",    "[0-3]" },
++    { "VERBOSE",    "[0-9]+" },
++};
++
++struct ggml_hexagon_option_store {
++    std::mutex                                   mutex;
++    std::unordered_map<std::string, std::string> values;
++    bool                                         read = false;  // registered: too late to change one
++};
++
++static ggml_hexagon_option_store & hexagon_options() {
++    static ggml_hexagon_option_store store;
++    return store;
++}
++
++// the value in force, NULL: the default. Only while the backend is registered.
++static const char * hexagon_option(const char * name) {
++    const std::string env_name = std::string("GGML_HEXAGON_") + name;
++    if (const char * env = getenv(env_name.c_str())) {
++        GGML_LOG_INFO("ggml-hex: %s=%s from the environment\n", env_name.c_str(), env);
++        return env;
++    }
++    auto & store = hexagon_options();
++    std::lock_guard<std::mutex> lock(store.mutex);
++    store.read = true;
++    auto it = store.values.find(name);
++    return it == store.values.end() ? NULL : it->second.c_str();
++}
++
++int ggml_backend_hexagon_set_option(const char * name, const char * value, char * err, size_t err_size) {
++    auto refuse = [&](const std::string & why) {
++        if (err && err_size) {
++            snprintf(err, err_size, "%s", why.c_str());
++        }
++        return 1;
++    };
++    const ggml_hexagon_option_rule * rule = NULL;
++    for (const auto & r : hexagon_option_rules) {
++        if (name && strcmp(name, r.name) == 0) {
++            rule = &r;
++        }
++    }
++    if (!rule) {
++        return refuse(std::string("unknown option ") + (name ? name : "(null)"));
++    }
++    if (value && !std::regex_match(value, std::regex(rule->pattern))) {
++        return refuse(std::string("bad value '") + value + "'");
++    }
++    if (getenv((std::string("GGML_HEXAGON_") + name).c_str())) {
++        return refuse(std::string("the environment variable GGML_HEXAGON_") + name + " overrides it");
++    }
++    auto & store = hexagon_options();
++    std::lock_guard<std::mutex> lock(store.mutex);
++    auto it = store.values.find(name);
++    const bool same = value ? it != store.values.end() && it->second == value : it == store.values.end();
++    if (same) {
++        return 0;
++    }
++    if (store.read) {
++        return refuse("the backend has already read its options; set them before the first use of ggml's devices");
++    }
++    if (value) {
++        store.values[name] = value;
++    } else {
++        store.values.erase(it);
++    }
++    return 0;
++}
++
+ static ggml_hexagon_device_config opt_device_configs[GGML_HEXAGON_MAX_SESSIONS];
+ 
+ int    opt_arch       = 0; // autodetect
+@@ -3724,36 +3825,36 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
+                   "please update hexagon_type to match ggml_type");
+ 
+-    const char * str_verbose  = getenv("GGML_HEXAGON_VERBOSE");
+-    const char * str_opbatch  = getenv("GGML_HEXAGON_OPBATCH");
+-    const char * str_opqueue  = getenv("GGML_HEXAGON_OPQUEUE");
+-    const char * str_oppoll   = getenv("GGML_HEXAGON_OPPOLL");
+-    const char * str_opfusion = getenv("GGML_HEXAGON_OPFUSION");
+-    const char * str_oplower  = getenv("GGML_HEXAGON_OPLOWER");
+-    const char * str_rt_repack = getenv("GGML_HEXAGON_RT_REPACK");
++    const char * str_verbose  = hexagon_option("VERBOSE");
++    const char * str_opbatch  = hexagon_option("OPBATCH");
++    const char * str_opqueue  = hexagon_option("OPQUEUE");
++    const char * str_oppoll   = hexagon_option("OPPOLL");
++    const char * str_opfusion = hexagon_option("OPFUSION");
++    const char * str_oplower  = hexagon_option("OPLOWER");
++    const char * str_rt_repack = hexagon_option("RT_REPACK");
+     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
+-    const char * str_profile  = getenv("GGML_HEXAGON_PROFILE");
++    const char * str_profile  = hexagon_option("PROFILE");
+     const char * str_etm      = getenv("GGML_HEXAGON_ETM");
+-    const char * str_nhvx     = getenv("GGML_HEXAGON_NHVX");
+-    const char * str_nhmx     = getenv("GGML_HEXAGON_NHMX");
+-    const char * str_vtcm_size = getenv("GGML_HEXAGON_VTCM_SIZE");
+-    const char * str_mm_select = getenv("GGML_HEXAGON_MM_SELECT");
+-    const char * str_mm_fwht   = getenv("GGML_HEXAGON_MM_FWHT");
+-    const char * str_fa_select = getenv("GGML_HEXAGON_FA_SELECT");
+-    const char * str_fa_split  = getenv("GGML_HEXAGON_FA_SPLIT");
+-    const char * str_li_select = getenv("GGML_HEXAGON_LI_SELECT");
+-    const char * str_gdn_select = getenv("GGML_HEXAGON_GDN_SELECT");
+-    const char * str_ssm_select = getenv("GGML_HEXAGON_SSM_SELECT");
++    const char * str_nhvx     = hexagon_option("NHVX");
++    const char * str_nhmx     = hexagon_option("NHMX");
++    const char * str_vtcm_size = hexagon_option("VTCM_SIZE");
++    const char * str_mm_select = hexagon_option("MM_SELECT");
++    const char * str_mm_fwht   = hexagon_option("MM_FWHT");
++    const char * str_fa_select = hexagon_option("FA_SELECT");
++    const char * str_fa_split  = hexagon_option("FA_SPLIT");
++    const char * str_li_select = hexagon_option("LI_SELECT");
++    const char * str_gdn_select = hexagon_option("GDN_SELECT");
++    const char * str_ssm_select = hexagon_option("SSM_SELECT");
+     const char * str_ar_select = getenv("GGML_HEXAGON_AR_SELECT");
+     const char * str_ar_scatter = getenv("GGML_HEXAGON_AR_SCATTER");
+     const char * str_ndev     = getenv("GGML_HEXAGON_NDEV");
+     const char * str_arch     = getenv("GGML_HEXAGON_ARCH");
+-    const char * str_vmem     = getenv("GGML_HEXAGON_VMEM");
+-    const char * str_mbuf     = getenv("GGML_HEXAGON_MBUF");
++    const char * str_vmem     = hexagon_option("VMEM");
++    const char * str_mbuf     = hexagon_option("MBUF");
+     const char * str_optrace  = getenv("GGML_HEXAGON_OPTRACE");
+-    const char * str_hostbuf  = getenv("GGML_HEXAGON_HOSTBUF");
++    const char * str_hostbuf  = hexagon_option("HOSTBUF");
+     const char * str_dma64    = getenv("GGML_HEXAGON_DMA64");
+-    const char * str_power_mode = getenv("GGML_HEXAGON_POWER_MODE");
++    const char * str_power_mode = hexagon_option("POWER_MODE");
+ 
+     // Init Arch first since it affects other defaults
+     int hw_arch = 0;
+@@ -3843,7 +3944,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_hostbuf = str_hostbuf ? atoi(str_hostbuf) != 0 : opt_hostbuf;
+ 
+     // Parse device configuration
+-    const char * str_devices  = getenv("GGML_HEXAGON_DEVICES");
++    const char * str_devices  = hexagon_option("DEVICES");
+     if (!str_devices && str_ndev && str_ndev[0] != '\0') {
+         GGML_LOG_WARN("DEPRECATED: GGML_HEXAGON_NDEV is deprecated. use GGML_HEXAGON_DEVICES instead\n");
+         str_devices = str_ndev;
