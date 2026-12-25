@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:30:00 +0800
+Subject: [PATCH] ggml-hexagon: matmuls with the first rows of a weight
+
+A weight is rewritten into tiles in its own memory the first time an NPU
+uses it, and only the tensor itself is marked. A view of its first rows,
+such as a draft head that scores part of the vocabulary (patch 0011), was
+taken for a flat weight: not supported for a quantized type, so the CPU
+computed it, from tiles it read as flat rows. The drafts were garbage and
+none was accepted.
+
+Such a view now counts as tiled when the weight is or will be, and is
+marked when the graph is prepared. Only for buffers of weights: a cache of
+the same shape is read flat by others. Tiles hold 32 rows; a view that ends
+inside one reads the tile whole, like a weight with that many rows.
+---
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -2765,6 +2765,14 @@ static inline bool ggml_hexagon_op_is_compute(const struct ggml_tensor * node) {
+ }
+ 
+ static void ggml_hexagon_tensor_repack(ggml_tensor * tensor, ggml_hexagon_session * sess) {
++    if (ggml_tensor * weight = htp_tensor_first_rows_of(tensor)) {
++        // the same memory: tile the weight once, then the view reads tiles too
++        ggml_hexagon_tensor_repack(weight, sess);
++        if (tensor->data != nullptr && ggml_hexagon_tensor_is_tiled(weight)) {
++            ggml_hexagon_tensor_set_flags(tensor, ggml_hexagon_tensor_get_flags(weight) & (HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED));
++        }
++        return;
++    }
+     if (tensor->data == nullptr || ggml_hexagon_tensor_is_tiled(tensor) || !ggml_hexagon_tensor_can_tile(tensor)) {
+         return;
+     }
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -118,6 +118,22 @@ static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor *
+     return m;
+ }
+ 
++// The weight that t shows the first rows of, NULL if t is anything else. Such a
++// view reads the weight's tiles in place: they are stored 32 rows at a time.
++static inline struct ggml_tensor * htp_tensor_first_rows_of(const struct ggml_tensor * t) {
++    struct ggml_tensor * w = t->view_src;
++    if (t->op != GGML_OP_VIEW || !w || w->op != GGML_OP_NONE || w->view_src || t->view_offs != 0 ||
++        t->type != w->type || t->ne[0] != w->ne[0] || t->nb[0] != w->nb[0] || t->nb[1] != w->nb[1] ||
++        t->ne[1] > w->ne[1] || t->ne[2] != 1 || t->ne[3] != 1) {
++        return NULL;
++    }
++    // only a weight may be tiled in place: others read a cache of that shape flat
++    if (!w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        return NULL;
++    }
++    return w;
++}
++
+ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
+     if (opt_rt_repack == 0) {
+         return false;
+@@ -135,6 +151,10 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
+ }
+ 
+ static inline bool ggml_hexagon_tensor_will_tile(const struct ggml_tensor * t) {
++    const struct ggml_tensor * w = htp_tensor_first_rows_of(t);
++    if (w) {
++        t = w;
++    }
+     return ggml_hexagon_tensor_is_tiled(t) || ggml_hexagon_tensor_can_tile(t);
+ }
+ 
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -1371,7 +1371,8 @@ static bool htp_matmul_check_types(
+         case GGML_TYPE_Q6_K:
+         case GGML_TYPE_Q3_K:
+         case GGML_TYPE_Q2_K:
+-            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) || ggml_is_view(src0)) {
++            if (!ggml_is_contiguous(src0) || ggml_is_permuted(src0) ||
++                (ggml_is_view(src0) && !htp_tensor_first_rows_of(src0))) {
+                 return false;
+             }
+             return src0->ne[0] % ggml_blck_size(src0->type) == 0;
