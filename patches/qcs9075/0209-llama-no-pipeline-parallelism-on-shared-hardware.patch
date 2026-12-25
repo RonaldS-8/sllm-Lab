@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:52:00 +0800
+Subject: [PATCH] llama: no pipeline parallelism on devices that share their
+ hardware
+
+With two devices llama.cpp keeps up to four physical batches in flight, one
+per device at a time. That takes four copies of the inputs of each split and
+keeps a draft context from using the compute buffers of its target. On the
+QCS9075 the two devices are the same two NPUs, seen through two sessions
+because one session can address only about 3 GB: they never work at the same
+time, and the memory is what is short.
+
+So it is off unless LLAMA_PIPELINE_PARALLEL=1, the upstream behaviour; 0 and 1
+are the only values. This holds for every machine this is built for: with
+devices that do not share their hardware, set it to 1.
+---
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -663,6 +663,16 @@ llama_context::llama_context(
+             }
+         }
+ 
++        // LLAMA_PIPELINE_PARALLEL (default 0, 1 = upstream's rule). 0 is right only where the devices are the
++        // same hardware, as the two of the QCS9075 are: nothing can overlap there. It holds on any machine
++        const char * overlap = getenv("LLAMA_PIPELINE_PARALLEL");
++        if (overlap && strcmp(overlap, "0") != 0 && strcmp(overlap, "1") != 0) {
++            throw std::runtime_error(std::string("LLAMA_PIPELINE_PARALLEL must be 0 or 1, got '") + overlap + "'");
++        }
++        if (!overlap || strcmp(overlap, "0") == 0) {
++            pipeline_parallel = false;
++        }
++
+         cparams.pipeline_parallel = pipeline_parallel;
+ 
+         if (cparams.pipeline_parallel) {
