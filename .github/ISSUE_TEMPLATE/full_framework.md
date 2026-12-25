@@ -1,6 +1,6 @@
 ---
 name: 获取完整框架 / 商务合作
-about: 申请完整框架（含 NPU/GPU 加速）用于评估、测速或商用
+about: 完整框架不公开，需要的话在这里联系作者
 title: "[Inquiry] "
 labels: inquiry
 ---

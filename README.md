@@ -2,11 +2,11 @@
 
 # sllm-Lab
 
-**RK3588 端侧大模型推理：llama.cpp 加速补丁**
+**RK3588、QCS9075 端侧大模型推理：llama.cpp 加速补丁**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![llama.cpp](https://img.shields.io/badge/llama.cpp-b11655-orange.svg)](https://github.com/ggml-org/llama.cpp/tree/47f5a64ae12833b9092c6c47b54aa9f310c4f6f1)
-[![Platform](https://img.shields.io/badge/platform-RK3588%20%7C%20x86-lightgrey.svg)](#性能)
+[![Platform](https://img.shields.io/badge/platform-RK3588%20%7C%20QCS9075%20%7C%20x86-lightgrey.svg)](#性能)
 [![Model](https://img.shields.io/badge/model-Qwen3.5--4B-green.svg)](https://huggingface.co/Qwen/Qwen3.5-4B)
 
 [性能](#性能) ·
@@ -23,7 +23,13 @@
 我们在 RK3588（4×A76 + 4×A55、Mali-G610、3 核 NPU）上做 CPU、GPU、
 NPU 统一调度的端侧推理框架，只存一份 Q4 GGUF 模型。**sllm-Lab 是这个
 框架中可开源的部分**：对 llama.cpp 本身的改进，可以单独应用到上游
-llama.cpp。NPU/GPU 加速等闭源部分不在本库。
+llama.cpp。
+
+- RK3588：NPU/GPU 后端等闭源部分不在本库，这里是 CPU 和投机解码的补丁。
+- QCS9075：NPU 用的是上游自带的 Hexagon 后端，对它的改进也在本库，见
+  [patches/qcs9075/](patches/qcs9075/README.md)。
+
+两个平台用的 llama.cpp 提交不同，补丁不能混用。
 
 ## 亮点
 
@@ -36,10 +42,14 @@ llama.cpp。NPU/GPU 加速等闭源部分不在本库。
   2.91–2.96 GB，比原生 CPU llama.cpp 的 3.01 GB 还少。
 - **加速不损精度**：完整框架的困惑度（PPL）16.34，原生 CPU llama.cpp 为
   16.61；我们早期 NPU 直接 int8、不处理异常值的版本是 17.06。
+- **QCS9075 上出字约 25 tok/s**：完整框架比同一版本的原生 llama.cpp 快约
+  37%，连续对话的首字时间约为一半，两边都开 MTP。
 - **结果可核对**：大部分 CPU 内核改动与原实现逐位一致，每个补丁都写明
   是否改变输出。
 
 ## 性能
+
+先是 RK3588 的数字，QCS9075 的见[本节末尾](#qcs9075-性能)。
 
 <p align="center">
   <picture>
@@ -117,6 +127,54 @@ PPL。原生 RKLLM 的 PPL 未测。
 
 </details>
 
+### QCS9075 性能
+
+Qwen3.5-4B Q4_K_M，两边都用 NPU、都开 MTP 每步猜 1 个，2026-12-26：
+
+| 项目 | **sllm 完整框架 0.3.0** | 原生 llama.cpp `1d113fe` |
+|---|---:|---:|
+| 出字（tok/s） | **24.95–24.98** | 18.22–18.23 |
+| 短问题，首字（ms） | **234** | 337 |
+| 连续对话，第 2 轮起的首字（ms） | **266** | 508–509 |
+| 约 900–1000 token 的文档，追问的首字（ms） | **243** | 548 |
+| 1241 token 的提示，首字（ms） | **806–808** | 867–869 |
+| 和 NPU 共享的内存（MiB） | **4014** | 4468 |
+
+**只问一个问题时，原生 llama.cpp 关掉缓存，首字比我们短**
+（`--cache-ram 0 --ctx-checkpoints 0`，这样设置时没有测连续对话）：
+
+| 提示长度（token） | sllm 完整框架，首字 | 原生，关掉缓存，首字 |
+|---:|---:|---:|
+| 42 | 235 ms | 225 ms |
+| 85 | 249 ms | 179 ms |
+| 357 | 346 ms | 276 ms |
+| 1241 | 807 ms | 746 ms |
+
+- 回答：40 道有标准答案的题，两边都对 39 道；一张票据的 3 个问题，两边都对。
+  测速的 50 个回答里 40 个逐字相同，其余措辞不同。
+- 精度：完整框架没有单独测困惑度。原生 llama.cpp 打上本库的补丁后是
+  6.4128，不打也是 6.4128，纯 CPU 是 6.4179（误差约 ±0.36）。
+- 完整框架含闭源部分；只打本库补丁时速度低于此。
+
+<details>
+<summary>测试条件</summary>
+
+| 项 | 条件 |
+|---|---|
+| 板子 | QCS9075，36 GB 内存，风扇全速，NPU 不超过 77 °C |
+| 共同设置 | 同一个模型文件，1 人使用，上下文 4096，8 线程，贪心，关闭思考 |
+| 原生 llama.cpp | `llama-server`，命令见 [patches/qcs9075/README.md](patches/qcs9075/README.md#运行)，不设 `GGML_HEXAGON_MM_PIPE_ROWS`（那是补丁才有的） |
+| sllm | 自带的服务，`--mtp 1`；默认设置可能不同 |
+| 出字 | 16 个短问题，每个生成 75 token，不含第一个 token |
+| 首字 | 从发出请求到收到第一段文字；短问题和各长度取中位数，对话和文档取平均 |
+| 重复 | 各启动两次，表中是两次的范围，相同时只写一个数 |
+| 困惑度 | `llama-perplexity`，llama.cpp 的 `docs/build.md`，8 块，每块 512 token |
+
+同一次开机内测完。两个程序不是交替跑的，前后约隔 25 分钟；中间用同一个程序
+在前后两轮各测两次，出字平均相差 0.7%。只在这一块板子上测过。
+
+</details>
+
 ## 快速开始
 
 ### 环境
@@ -125,6 +183,9 @@ PPL。原生 RKLLM 的 PPL 未测。
 - CMake 3.18+、GCC/Clang；
 - ARM 补丁面向 AArch64（RK3588 等），x86 补丁面向有 AVX-VNNI、
   没有 AVX-512 的 Intel CPU。两组互不依赖。
+
+**QCS9075 用另一个 llama.cpp 提交**（`1d113fe`），编译和运行见
+[patches/qcs9075/README.md](patches/qcs9075/README.md)。以下是 RK3588 和 x86 的。
 
 ### 应用补丁并编译
 
@@ -216,6 +277,21 @@ top-1 95.10% → 95.08%，在误差（±0.0026）以内。
 `GGML_CPU_FA_GROUP=0` 关掉 0022，走原来的逐行路径。编号 0001、0015、
 0020、0021、0023、0024、0027、0029、0030、0035 不在本库。补丁按编号顺序应用。
 
+### QCS9075（`patches/qcs9075/`）
+
+12 个补丁，基于 llama.cpp `1d113fe`，编号只在该目录内有效：
+
+| 补丁 | 内容 |
+|---|---|
+| 0011、0014、0025、0028 | MTP 投机解码：`patches/` 里同号补丁按新底版改写 |
+| 0201、0202 | Hexagon 后端：按名字设置参数；能读权重的前若干行（0011 需要） |
+| 0203、0206 | 小批次边算边搬权重（0206 默认关） |
+| 0205 | NPU 侧取请求时不用阻塞式等待 |
+| 0208、0209、0211 | 内存：设上限、超过时报错；去掉两处多占的内存 |
+
+每个补丁对输出的影响、怎么关、已知限制，见
+[patches/qcs9075/README.md](patches/qcs9075/README.md)。
+
 ### x86（`patches/x86/`）
 
 没有 AVX-512 的 Intel CPU 上，Q4_K_M 预填充约 +46%，结果逐字节不变；
@@ -227,6 +303,7 @@ top-1 95.10% → 95.08%，在误差（±0.0026）以内。
 ```text
 sllm-Lab/
 ├── patches/           ARM、Qwen3.5、投机解码补丁（git format-patch）
+│   ├── qcs9075/       QCS9075 补丁及说明（另一个 llama.cpp 提交）
 │   └── x86/           x86 AVX-VNNI / F16 内核补丁及说明
 ├── docs/images/       README 用图
 ├── .github/           Issue 与 PR 模板
@@ -236,14 +313,11 @@ sllm-Lab/
 
 ## 获取完整框架
 
-本库只含可开源的部分。需要完整框架（含 NPU/GPU 加速，预填充约
-121 tok/s）用于评估、测速或商用，可以：
+本库只含可开源的部分。完整框架（RK3588 和 QCS9075 都有）不公开，保留所有
+权利，也不适用本库的 MIT 许可证。需要的话请联系作者：
 
 - 提 Issue，选择"获取完整框架 / 商务合作"模板，写明用途、硬件与模型；
 - 或发邮件到 song.s.z@outlook.com。
-
-完整框架以二进制交付，附测速接口与说明，便于在你的板子上复现上面的
-数字。
 
 ## 参与贡献
 
@@ -256,7 +330,8 @@ sllm-Lab/
   性能问题请附测试条件。一个 Issue 只说一件事。
 - **Pull Request**：
   - 一个 PR 只做一个改动，对应一个补丁文件；
-  - 补丁用 `git format-patch` 基于 `47f5a64` 生成，编号从 0100 起；
+  - 补丁用 `git format-patch` 基于 `47f5a64` 生成，编号从 0100 起；QCS9075 的
+    基于 `1d113fe`，放在 `patches/qcs9075/`，编号从 0300 起；
   - 说明是否改变输出（逐位不变，或给出困惑度 / KL 散度），并附改动前后
     的速度与测试条件；
   - 非法输入要明确报错，不允许悄悄回退到默认值。
@@ -267,6 +342,7 @@ sllm-Lab/
 
 本库以 [MIT](LICENSE) 许可证发布。补丁修改的 llama.cpp / ggml 同为 MIT，
 版权归 The ggml authors。提交到本库的贡献同样按 MIT 许可证发布。
+MIT 只适用于本库里的内容，不包括完整框架。
 
 ## 贡献者
 
