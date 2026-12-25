@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:30:00 +0800
+Subject: [PATCH] ggml-hexagon: the NPU side looks into its queue without
+ waiting in it
+
+A session's thread on the NPU waited for its next packet in dspqueue_peek
+with a timeout of 50 ms. On the QCS9075 that call now and then does not
+come back, neither for a packet that is in the queue nor for the timeout,
+while dspqueue_peek_noblock in another thread of the process sees the
+packet. The host then waits for ever, and so does the other NPU of the
+device, at the next barrier.
+
+The thread now looks without waiting and sleeps 100 us between looks, as
+the loop over the packets does for 10 ms after each batch already; 1 ms
+once nothing has come for a second.
+
+Co-authored-by: lyy26299 <119800160+lyy26299@users.noreply.github.com>
+---
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -1518,23 +1518,34 @@ static void htp_packet_callback(dspqueue_t queue, int error, void * context) {
+     }
+ }
+ 
++// Sleep between two looks into the empty queue: short while batches keep
++// coming, longer once none has come for a second.
++static uint32_t idle_sleep_usec(uint32_t n_looks) {
++    return n_looks < 10000 ? DSPQUEUE_POLL_TIMEOUT_USEC : 1000;
++}
++
+ static void htp_main_thread(void * context) {
+     struct htp_context * ctx = (struct htp_context *) context;
+ 
+     FARF(HIGH, "htp-main-thread: started");
+-    unsigned n_err = 0;
++    unsigned n_err   = 0;
++    uint32_t n_looks = 0;  // into the queue since the last packet
+ 
+     while (!atomic_load(&ctx->killed)) {
+         uint32_t flags = 0;
+         uint32_t num_buffers = 0;
+         uint32_t message_length = 0;
+ 
+-        int err = dspqueue_peek(ctx->dsp_queue, &flags, &num_buffers, &message_length, 50000);
++        // Not the blocking dspqueue_peek: on the QCS9075 it now and then misses a packet and does not come back
++        // after its timeout either, though a look without waiting sees the packet. The host, and with a device
++        // of two NPUs the other one, then wait for ever.
++        int err = dspqueue_peek_noblock(ctx->dsp_queue, &flags, &num_buffers, &message_length);
+         if (err == 0) {
+-            n_err = 0;
++            n_err   = 0;
++            n_looks = 0;
+             process_ops(ctx);
+         } else if (err == AEE_EWOULDBLOCK || err == AEE_EEXPIRED || err == QURT_ETIMEDOUT) {
+-            continue;
++            qurt_sleep(idle_sleep_usec(n_looks++));
+         } else {
+             ++n_err;
+             if (err == AEE_EBADSTATE || err == AEE_EBADITEM || err == AEE_EBADPARM || n_err > 1000) {
