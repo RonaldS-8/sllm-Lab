@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 20:00:00 +0800
+Subject: [PATCH] ggml-hexagon: from how many rows HMX matmuls fetch weights
+ ahead
+
+An HMX matmul with more than 32 rows per NPU fetches the next weights while
+it multiplies the last ones. With fewer it does one after the other, though
+the weights are all there is to wait for in a small batch: on the QCS9075,
+two NPUs per device, a prompt of 29 tokens took longer than one of 91.
+
+GGML_HEXAGON_MM_PIPE_ROWS=<n> overlaps them from n rows per NPU on. Default
+0: the rule as before.
+
+Co-authored-by: lyy26299 <119800160+lyy26299@users.noreply.github.com>
+---
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -108,6 +108,7 @@ static const ggml_hexagon_option_rule hexagon_option_rules[] = {
+     { "NHMX",       "[01]" },
+     { "MM_SELECT",  "[0-3]" },
+     { "MM_FWHT",    "[0-2]" },
++    { "MM_PIPE_ROWS", "[0-9]+" },
+     { "FA_SELECT",  "[0-3]" },
+     { "FA_SPLIT",   "[01]" },
+     { "LI_SELECT",  "[0-2]" },
+@@ -237,6 +238,7 @@ size_t opt_mbuf_total  = 0;                        // total buffer space limit (
+ 
+ int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+ int    opt_mm_fwht       = 1; // 0 = off, 1 = auto (default, Q6_K/Q8_0/F8_E4M3), 2 = always enable online block-32 FWHT in W8A8 HMX matmul
++int    opt_mm_pipe_rows  = 0; // rows per NPU from which HMX matmuls fetch weights while they multiply, 0 = more than one tile row (default)
+ int    opt_fa_select     = 3; // 3 = INT HMX W8A8 (default) -> FP16 HMX -> HVX -> CPU, 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
+ int    opt_fa_split      = 1; // 1 = head-split + team-split when n_kv_heads < N_cores (default), 0 = off
+ int    opt_li_select     = 2; // 2 = HMX -> HVX, 1 = HVX, 0 = CPU (unsupported)
+@@ -3848,6 +3850,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_vtcm_size = hexagon_option("VTCM_SIZE");
+     const char * str_mm_select = hexagon_option("MM_SELECT");
+     const char * str_mm_fwht   = hexagon_option("MM_FWHT");
++    const char * str_mm_pipe_rows = hexagon_option("MM_PIPE_ROWS");
+     const char * str_fa_select = hexagon_option("FA_SELECT");
+     const char * str_fa_split  = hexagon_option("FA_SPLIT");
+     const char * str_li_select = hexagon_option("LI_SELECT");
+@@ -3923,6 +3926,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_vtcm_size = str_vtcm_size ? parse_size(str_vtcm_size)                 : opt_vtcm_size;
+     opt_mm_select = str_mm_select ? atoi(str_mm_select)                   : opt_mm_select;
+     opt_mm_fwht   = str_mm_fwht   ? atoi(str_mm_fwht)                     : opt_mm_fwht;
++    opt_mm_pipe_rows = str_mm_pipe_rows ? atoi(str_mm_pipe_rows)          : opt_mm_pipe_rows;
+     opt_fa_select = str_fa_select ? atoi(str_fa_select)                   : opt_fa_select;
+     opt_fa_split  = str_fa_split  ? atoi(str_fa_split)                   : opt_fa_split;
+     opt_li_select = str_li_select ? atoi(str_li_select)                   : opt_li_select;
+--- a/ggml/src/ggml-hexagon/htp-common.h
++++ b/ggml/src/ggml-hexagon/htp-common.h
+@@ -23,6 +23,7 @@ extern size_t opt_mbuf_static;
+ extern size_t opt_mbuf_total;
+ 
+ extern int    opt_mm_select;
++extern int    opt_mm_pipe_rows;
+ extern int    opt_mm_fwht;
+ extern int    opt_fa_select;
+ extern int    opt_fa_split;
+--- a/ggml/src/ggml-hexagon/htp-kparams.cpp
++++ b/ggml/src/ggml-hexagon/htp-kparams.cpp
+@@ -854,7 +854,9 @@ static bool htp_kparams_solve_hmx_mm(
+         m_for_solver          = (int) std::max(m_dev0, m_last);
+         m_for_solver_padded   = hex_round_up(std::max(m_for_solver, 32), 32);
+     }
+-    const bool pipeline       = is_matmul_id ? false : htp_mm_hmx_pipeline(m_for_solver);
++    const bool pipeline       = is_matmul_id         ? false
++                              : opt_mm_pipe_rows > 0 ? m_for_solver >= opt_mm_pipe_rows
++                                                     : htp_mm_hmx_pipeline(m_for_solver);
+     const bool is_batched_val = is_matmul_id ? false : is_batched;
+     const int  group_size     = (ne02 > 0 ? ne12 / ne02 : 1);
+ 
