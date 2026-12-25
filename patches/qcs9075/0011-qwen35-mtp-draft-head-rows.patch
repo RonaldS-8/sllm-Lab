@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:50:00 +0800
+Subject: [PATCH] qwen35: MTP draft head over the first LLAMA_MTP_HEAD_ROWS
+ token ids
+
+patches/0011 for llama.cpp 1d113fe07. Each MTP draft read the whole 248k-row
+output head. LLAMA_MTP_HEAD_ROWS=<n> makes the draft head
+score only token ids [0, n), a view of the same weight (no copy).
+Verification still uses the full head, so the generated text does not
+change; only the acceptance rate can. 0 keeps the full head. Anything but a
+whole number is an error.
+
+Drafts are now picked by a top-k in the graph (upstream). It works on the
+scored rows as they are, so the logits are only filled up with -inf for a
+sequence whose logits are read. On Hexagon this needs 0202: without it a
+view of the head is computed on the CPU, from the NPU's tiles.
+---
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -1,6 +1,28 @@
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
+ 
++#include <cerrno>
++#include <cmath>
++#include <cstdlib>
++#include <stdexcept>
++#include <string>
++
++// LLAMA_MTP_HEAD_ROWS=<n> (default 131072, 0 = all): how many token ids, from 0
++// on, the MTP draft head scores. BPE ids are roughly in order of frequency.
++static int64_t mtp_head_rows() {
++    static const int64_t rows = [] {
++        const char * s = getenv("LLAMA_MTP_HEAD_ROWS");
++        char *       end = nullptr;
++        errno = 0;
++        const long long n = s ? strtoll(s, &end, 10) : 131072;
++        if (s && (*s < '0' || *s > '9' || *end != '\0' || errno != 0)) {
++            throw std::runtime_error(std::string("LLAMA_MTP_HEAD_ROWS must be a whole number from 0 on, got '") + s + "'");
++        }
++        return (int64_t) n;
++    }();
++    return rows;
++}
++
+ void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+@@ -701,7 +723,27 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
+     if (model.d2t) {
+         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+     }
+-    cur = build_lora_mm(head_w, cur);
++    const int64_t n_rows = mtp_head_rows();
++    const int64_t n_rest = head_w->ne[1] - n_rows;
++    if (!model.d2t && n_rows > 0 && n_rest > 0) {
++        cur = ggml_mul_mat(ctx0, ggml_view_2d(ctx0, head_w, head_w->ne[0], n_rows, head_w->nb[1], 0), cur);
++
++        // A sampler in the graph takes its candidates from these rows, and a
++        // row is a token id. Whoever reads the logits gets the whole
++        // vocabulary, -inf where nothing was scored.
++        bool read = false;
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            for (int32_t j = 0; ubatch.output[i] && j < ubatch.n_seq_id[i]; ++j) {
++                read = read || samplers.count(ubatch.seq_id[i][j]) == 0;
++            }
++        }
++        if (read) {
++            ggml_tensor * rest = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_rest, cur->ne[1]);
++            cur = ggml_concat(ctx0, cur, ggml_fill(ctx0, rest, -INFINITY), 0);
++        }
++    } else {
++        cur = build_lora_mm(head_w, cur);
++    }
+     cb(cur, "result_output", -1);
+ 
+     if (model.d2t) {
