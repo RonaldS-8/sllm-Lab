@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 19:28:00 +0800
+Subject: [PATCH] ggml-hexagon: no room for weight tiles in the state of a few
+ sequences
+
+A buffer keeps room to rewrite each weight in place as tiles of 32 rows. Any
+F32 matrix of two rows or more counted as a weight, also the state of a
+recurrent model, one row per sequence: with 2 to 15 sequences it took up to 8
+times its size (Qwen3.5-4B, 3 sequences: 846 instead of 159 MiB of the NPUs'
+address space). Tiles hold F32 as fp16, so from 16 rows on they never need
+more than the tensor has. Smaller F32 matrices stay as they are.
+
+F32_TILE_ROWS=2 is the upstream behaviour.
+---
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -103,6 +103,7 @@ static const ggml_hexagon_option_rule hexagon_option_rules[] = {
+     { "OPFUSION",   "[01]" },
+     { "OPLOWER",    "[01]" },
+     { "RT_REPACK",  "[01]" },
++    { "F32_TILE_ROWS", "[2-9]|[1-9][0-9]+" },
+     { "HOSTBUF",    "[01]" },
+     { "NHVX",       "[0-9]+" },
+     { "NHMX",       "[01]" },
+@@ -259,6 +260,7 @@ int    opt_oppoll    = 0;    // polling for batch completions
+ int    opt_opfusion  = 1;    // enable/disable op fusion
+ int    opt_oplower   = 1;    // lower internal F32 ops to F16 (0: off, 1: on)
+ int    opt_rt_repack = 1;    // runtime repacking: 0 = disabled, 1 = all tileable weights (default)
++int    opt_f32_tile_rows = 16; // F32 matrices of fewer rows are no weights: not repacked, and no room kept for it (2 = every matrix)
+ 
+ static std::regex* opt_opfilter = NULL; // regex of ops to not claim
+ 
+@@ -3867,6 +3869,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     const char * str_opfusion = hexagon_option("OPFUSION");
+     const char * str_oplower  = hexagon_option("OPLOWER");
+     const char * str_rt_repack = hexagon_option("RT_REPACK");
++    const char * str_f32_tile_rows = hexagon_option("F32_TILE_ROWS");
+     const char * str_opfilter = getenv("GGML_HEXAGON_OPFILTER");
+     const char * str_profile  = hexagon_option("PROFILE");
+     const char * str_etm      = getenv("GGML_HEXAGON_ETM");
+@@ -3936,6 +3939,7 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_opfusion  = str_opfusion ? atoi(str_opfusion)                     : opt_opfusion;
+     opt_oplower   = str_oplower  ? (atoi(str_oplower) != 0 ? 1 : 0)       : opt_oplower;
+     opt_rt_repack = str_rt_repack ? atoi(str_rt_repack)                   : opt_rt_repack;
++    opt_f32_tile_rows = str_f32_tile_rows ? atoi(str_f32_tile_rows)       : opt_f32_tile_rows;
+     opt_profile   = str_profile  ? atoi(str_profile)                      : 0;
+     opt_etm       = str_etm      ? atoi(str_etm)                          : 0;
+     if (str_power_mode) {
+--- a/ggml/src/ggml-hexagon/htp-repack.h
++++ b/ggml/src/ggml-hexagon/htp-repack.h
+@@ -7,6 +7,8 @@
+ #include "ggml.h"
+ #include "htp/htp-tensor.h"
+ 
++extern int opt_f32_tile_rows;
++
+ static inline bool htp_is_tiled_weight_type(enum ggml_type type) {
+     return type == GGML_TYPE_Q1_0  || type == GGML_TYPE_Q2_0   ||
+            type == GGML_TYPE_Q4_0  || type == GGML_TYPE_Q4_1   ||
+@@ -36,7 +38,9 @@ static inline bool htp_is_tiled_weight_tensor(const struct ggml_tensor * t) {
+         return false;
+     }
+     if (!htp_is_quantized_weight_type(t->type)) {
+-        return t->ne[1] > 1;
++        // Tiles come 32 rows at a time and hold F32 as fp16: below 16 rows they would take more room than the tensor.
++        // That is no weight worth tiling, but the state of a few sequences of a recurrent model, which is read as it is.
++        return t->ne[1] >= (t->type == GGML_TYPE_F32 ? opt_f32_tile_rows : 2);
+     }
+     return true;
+ }
