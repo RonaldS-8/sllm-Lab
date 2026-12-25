@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RonaldS-8 <RonaldS-8@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:20:00 +0800
+Subject: [PATCH] ggml-hexagon: fetch weights ahead for batches of 2 to 16 rows
+
+The HVX matmul with tiled weights keeps up to 16 tile rows of weights on
+their way for a single activation row. For more rows it asked for the next
+tile row only after the last one was multiplied and its results written, so
+the NPU's memory and vector units took turns. MTP verifies one draft per
+step, a batch of two rows: 72 ms against 57 ms for one row on the QCS9075,
+though both read the same weights.
+
+The scratch memory for the fetches was there already, unused. Now both
+matmuls with tiled weights (one weight, and several with the same
+activations) use it for up to 16 rows. The results go through the same
+in-order queue, from a ring of stages in the buffer they already had.
+
+v73 descriptors have 16-bit strides. Rows of results further apart, as for
+the output head, are written one by one: the queue's fallback for a wide
+stride waits for everything queued before it, which would undo this.
+---
+--- a/ggml/src/ggml-hexagon/htp/matmul-hvx.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-hvx.c
+@@ -117,6 +117,93 @@ struct htp_mm_context {
+     uint32_t vtcm_dst_size_per_hvx;
+ };
+ 
++typedef void (*hvx_mm_dot1_fn_t)(const uint32_t n, void * restrict s, const void * restrict vx, const void * restrict vy,
++                                 uint32_t valid_rows, const void * restrict sz, hvx_tiled_store_row_fn_t store_row);
++typedef void (*hvx_mm_dot2_fn_t)(const uint32_t n, void * restrict s0, void * restrict s1, const void * restrict vx,
++                                 const void * restrict vy0, const void * restrict vy1, uint32_t valid_rows,
++                                 const void * restrict sz0, const void * restrict sz1, hvx_tiled_store_row_fn_t store_row);
++
++#define HVX_MM_DST_STAGE_ROWS 32u  // each thread's result buffer holds this many rows of 128 bytes
++
++// Tile rows [ct_start, ct_end) of a weight times 2 to 16 activation rows, with
++// the weights fetched ahead as for a single row (hvx_mv_2d_tiled).
++//
++// The queue is in order and the results leave through it as well: the write of
++// tile row ct is queued behind the weights already asked for, so it comes out
++// `depth` tile rows later, just before the weights that were asked for after
++// it. The result buffer is a ring of that many stages, each free again by then.
++static void hvx_mm_tiled_rows_ahead(
++    dma_queue * dma_q, struct htp_thread_trace * tr, uint32_t n_prefetch, uint32_t ct_start, uint32_t ct_end,
++    uint8_t * vtcm_w, dma_addr_t w_data, uint32_t n_k_tiles, uint32_t tile_size, uint32_t aligned_tile_size,
++    const float * w_scale, uint32_t w_scale_stride,
++    const uint8_t * act, size_t act_stride, uint32_t act_nrows, uint32_t ne10,
++    uint8_t * vtcm_dst, dma_addr_t dst_data, size_t dst_row_size, uint32_t dst_elem_size, uint32_t ne0,
++    hvx_mm_dot1_fn_t dot1, hvx_mm_dot2_fn_t dot2, hvx_tiled_store_row_fn_t store_row
++) {
++    const uint32_t depth       = MIN(n_prefetch, HVX_MM_DST_STAGE_ROWS / act_nrows);
++    const size_t   stage_size  = (size_t) act_nrows * 128;
++    const uint32_t w_stride    = n_k_tiles * tile_size;
++    const uint32_t w_slot_size = n_k_tiles * aligned_tile_size;
++
++    // Rows further apart than a 2D descriptor's stride are written one by one:
++    // the queue's own fallback for them waits for everything queued before.
++    const bool     dst_2d    = dst_row_size <= DMA_MAX_2D_STRIDE;
++    const uint32_t dst_descs = dst_2d ? 1 : act_nrows;
++
++    uint32_t push_ct = ct_start;
++    for (uint32_t d = 0; d < depth && push_ct < ct_end; d++, push_ct++) {
++        dma_queue_push(dma_q, dma_make_data(vtcm_w + d * w_slot_size, w_data + (dma_addr_t) push_ct * w_stride),
++                       aligned_tile_size, tile_size, tile_size, n_k_tiles);
++    }
++
++    uint32_t n_writes = 0;
++    for (uint32_t ct = ct_start; ct < ct_end; ct++) {
++        if (ct - ct_start >= depth) {
++            for (uint32_t i = 0; i < dst_descs; i++) {
++                dma_queue_pop(dma_q);  // the write of ct - depth
++            }
++            n_writes -= dst_descs;
++        }
++        const uint8_t * w_tile      = (void *) dma_queue_pop(dma_q).dst;
++        const float *   w_scale_ptr = w_scale ? (w_scale + (size_t) ct * w_scale_stride) : NULL;
++        uint8_t *       stage       = vtcm_dst + (size_t) ((ct - ct_start) % depth) * stage_size;
++
++        const uint32_t valid_rows = ct * 32 < ne0 ? MIN(32u, ne0 - ct * 32) : 0;
++        const size_t   row_bytes  = (size_t) valid_rows * dst_elem_size;
++
++        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ct);
++        uint32_t r = 0;
++        for (; r + 1 < act_nrows; r += 2) {
++            dot2(ne10, stage + (size_t) (r + 0) * 128, stage + (size_t) (r + 1) * 128, w_tile,
++                 act + (r + 0) * act_stride, act + (r + 1) * act_stride, valid_rows, w_scale_ptr, w_scale_ptr, store_row);
++        }
++        if (r < act_nrows) {
++            dot1(ne10, stage + (size_t) r * 128, w_tile, act + r * act_stride, valid_rows, w_scale_ptr, store_row);
++        }
++        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ct);
++
++        const dma_addr_t dst_addr = dst_data + (dma_addr_t) ct * 32 * dst_elem_size;
++        if (dst_2d) {
++            dma_queue_push(dma_q, dma_make_data(dst_addr, stage), dst_row_size, 128, row_bytes, act_nrows);
++        } else {
++            for (uint32_t i = 0; i < act_nrows; i++) {
++                dma_queue_push(dma_q, dma_make_data(dst_addr + (dma_addr_t) i * dst_row_size, stage + (size_t) i * 128),
++                               row_bytes, row_bytes, row_bytes, 1);
++            }
++        }
++        n_writes += dst_descs;
++
++        if (push_ct < ct_end) {
++            dma_queue_push(dma_q, dma_make_data(w_tile, w_data + (dma_addr_t) push_ct * w_stride),
++                           aligned_tile_size, tile_size, tile_size, n_k_tiles);
++            push_ct++;
++        }
++    }
++    for (; n_writes > 0; n_writes--) {
++        dma_queue_pop(dma_q);
++    }
++}
++
+ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+     htp_matmul_preamble;
+ 
+@@ -131,7 +218,6 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
+     const uint32_t n_prefetch = kparams->n_prefetch;
+     assert(n_prefetch >= 2 && n_prefetch <= HTP_MM_MAX_PREFETCH && (n_prefetch & (n_prefetch - 1)) == 0);
+-    (void) n_prefetch;
+ 
+     const size_t dst_row_size  = nb1;
+     const size_t act_stride = mmctx->vtcm_act_stride;
+@@ -156,6 +242,14 @@ static void hvx_mm_2d_tiled(const htp_thread_t * th, unsigned int nth, unsigned
+         return;
+     }
+ 
++    if (act_nrows <= HVX_MM_DST_STAGE_ROWS / 2) {
++        hvx_mm_tiled_rows_ahead(dma_q, tr, n_prefetch, ct_start, ct_end, vtcm_src0_ptr, src0_row, n_k_tiles_w, tile_size,
++                                aligned_tile_size, mmctx->vtcm_scale, mmctx->scale_ct_stride, act_data, act_stride, act_nrows,
++                                ne10, vtcm_dst_ptr, dst->data + (dma_addr_t) cur_m_start * dst_row_size, dst_row_size,
++                                dst_elem_size, ne0, mmctx->vec_dot_32x1, mmctx->vec_dot_32x2, mmctx->store_row);
++        return;
++    }
++
+     dma_queue_push(dma_q, dma_make_data(vtcm_src0_ptr, src0_row + (dma_addr_t) ct_start * tile_row_stride),
+                    aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
+ 
+@@ -389,6 +483,11 @@ static void hvx_mm_nx_2d_tiled(const htp_thread_t * th, unsigned int nth, unsign
+             }
+             const size_t copy_bytes = (size_t) (MIN(end_row, dst->ne[0]) - start_row) * dst_elem_size;
+             dma_sync_write(dma_q, dst->data + (size_t) start_row * dst_elem_size, vtcm_dst_ptr, copy_bytes);
++        } else if (act_nrows <= HVX_MM_DST_STAGE_ROWS / 2) {
++            hvx_mm_tiled_rows_ahead(dma_q, tr, n_prefetch, ct_start, ct_end, vtcm_weight_ptr, src_w_row, n_k_tiles_w, tile_size,
++                                    aligned_tile_size, w_scale_base, w_scale_ct_stride, act_data, act_stride, act_nrows, ne10,
++                                    vtcm_dst_ptr, dst->data, dst_row_size, dst_elem_size, dst->ne[0],
++                                    mmctx->vec_dot_32x1_nx[widx], mmctx->vec_dot_32x2_nx[widx], store_row);
+         } else {
+             dma_queue_push(dma_q, dma_make_data(vtcm_weight_ptr, src_w_row + (dma_addr_t) ct_start * tile_row_stride),
+                            aligned_tile_size, tile_size, tile_size, n_k_tiles_w);
